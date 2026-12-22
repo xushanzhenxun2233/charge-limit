@@ -1,0 +1,1741 @@
+#!/system/bin/sh
+# ChargeLimit / 安如磐石 - 一加 / OPPO (oplus_chg) 充电功率限制
+# 原理: 写 /sys/class/oplus_chg/battery/cool_down 档位。
+#   - 私有超级闪充 (SVOOC/VOOC): 档位随协议回传给充电器 MCU，决定输出功率;
+#     档位越大功率越高，0 = 原厂满速 (SVOOC 默认回 0xF)。
+#     * 150W 双电芯 (旧平台): 15 档，约 10W/档 (估算)。
+#     * 100W 单电芯 (SM8850 / ColorOS 16): 内核 SVOOC_1_0 表 1→2A、4→3A、
+#       5→4A … 10→9A、11→10A (10V 下约 20W … 100W)，最高 11 档。
+#   - 非私有协议 (PD/QC/普通 USB): 内核把档位映射为输入电流上限
+#     (SM8850/ColorOS 16 实测: 1→1.2A, 2→1.5A, 3 及以上→2.0A)。
+#   - SM8850 (canoe) 上 cool_down 走 CHG_COMM 的 COOL_DOWN 投票器 (USER_VOTER, Min),
+#     写 0 = 撤票交还原厂 SMART_CHG; 内核投票更严格时尊重之，不反复抢写。
+# 可选: 用 mmi_charging_enable 做充电上限停充。
+# 读数: 电池电流优先 power_supply/battery/current_now，为 0 时回退解析
+#       oplus_chg/battery/battery_log_content (ibat_ma)；输入侧回退 wired_ibus_ma /
+#       wired_vbus_mv 与 UCSI source psy。
+PATH=/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:/system/bin:/system/xbin:$PATH
+export PATH
+
+SELF=$0
+case "$SELF" in */*) BIN_DIR=${SELF%/*} ;; *) BIN_DIR=. ;; esac
+if [ -z "$MODDIR" ]; then
+	MODDIR=$(cd "$BIN_DIR/.." 2>/dev/null && pwd)
+fi
+[ -f "$MODDIR/module.prop" ] || MODDIR=/data/adb/modules/chargelimit
+
+DATA=${CHARGELIMIT_DATA:-/data/adb/chargelimit}
+CONF=$DATA/config.conf
+STATE=$DATA/state
+ORIG=$DATA/orig.conf
+LOG=$DATA/log
+PIDF=$DATA/daemon.pid
+HTTPD_PID=$DATA/httpd.pid
+WWW=$MODDIR/www
+
+PS=${CHARGELIMIT_PS:-/sys/class/power_supply}
+OP=${CHARGELIMIT_OP:-/sys/class/oplus_chg}
+BATT=$PS/battery
+USB=$PS/usb
+COOL=$OP/battery/cool_down
+BCC=$OP/battery/bcc_current
+MMI=$OP/battery/mmi_charging_enable
+AGING=$OP/battery/aging_ffc_data
+VOTEDIR=/proc/oplus-votable/COOL_DOWN
+
+VER=v1.7.0
+# 以下平台相关默认值会被 detect_profile 覆盖
+MAX_LEVEL=15
+MAX_W=150
+MIN_W=5
+PRESETS="10 20 30 50 80"
+
+# ---------------------------------------------------------------- 基础工具
+is_num() {
+	case "${1:-}" in '' | *[!0-9]*) return 1 ;; esac
+	return 0
+}
+
+read_int() {
+	local v
+	v=$(cat "$1" 2>/dev/null | tr -dc '0-9-')
+	case "$v" in '' | '-') printf ''; return 1 ;; esac
+	case "$v" in
+	-*)
+		v=$(printf '%s' "${v#-}" | sed 's/^0*//')
+		[ -z "$v" ] && v=0
+		v="-$v"
+		;;
+	*)
+		v=$(printf '%s' "$v" | sed 's/^0*//')
+		[ -z "$v" ] && v=0
+		;;
+	esac
+	printf '%s' "$v"
+}
+
+write_sys() {
+	# write_sys <path> <value>
+	[ -e "$1" ] || return 1
+	printf '%s\n' "$2" >"$1" 2>/dev/null
+}
+
+log_msg() {
+	[ -d "$DATA" ] || mkdir -p "$DATA" 2>/dev/null
+	if [ -f "$LOG" ]; then
+		sz=$(wc -c <"$LOG" 2>/dev/null)
+		if [ "${sz:-0}" -gt 131072 ]; then
+			tail -n 300 "$LOG" >"$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+		fi
+	fi
+	printf '%s %s\n' "$(date '+%m-%d %H:%M:%S' 2>/dev/null)" "$1" >>"$LOG" 2>/dev/null
+}
+
+state_get() {
+	[ -f "$STATE" ] || return 0
+	sed -n "s/^$1=//p" "$STATE" 2>/dev/null | tail -n 1
+}
+
+state_set() {
+	local k="$1" v="$2" tmp="$STATE.tmp"
+	[ -d "$DATA" ] || mkdir -p "$DATA" 2>/dev/null
+	if [ -f "$STATE" ]; then
+		grep -v "^$k=" "$STATE" >"$tmp" 2>/dev/null
+	else
+		: >"$tmp"
+	fi
+	printf '%s=%s\n' "$k" "$v" >>"$tmp"
+	mv "$tmp" "$STATE" 2>/dev/null || cp "$tmp" "$STATE" 2>/dev/null
+}
+
+orig_get() {
+	[ -f "$ORIG" ] || return 0
+	sed -n "s/^$1=//p" "$ORIG" 2>/dev/null | tail -n 1
+}
+
+orig_set() {
+	local k="$1" v="$2" tmp="$ORIG.tmp"
+	[ -d "$DATA" ] || mkdir -p "$DATA" 2>/dev/null
+	if [ -f "$ORIG" ]; then
+		grep -v "^$k=" "$ORIG" >"$tmp" 2>/dev/null
+	else
+		: >"$tmp"
+	fi
+	printf '%s=%s\n' "$k" "$v" >>"$tmp"
+	mv "$tmp" "$ORIG" 2>/dev/null || cp "$tmp" "$ORIG" 2>/dev/null
+}
+
+# ---------------------------------------------------------------- 平台档案
+# 在 load_cfg 之前调用: 决定最大功率 / 最大档位 / 档位→功率表 / 预设
+detect_profile() {
+	PLAT=$(getprop ro.board.platform 2>/dev/null | tr -d ' \r\n')
+	CELLS=""
+	local raw c
+	raw=$(cat "$AGING" 2>/dev/null | tr -d ' \r\n')
+	case "$raw" in
+	*,*,*)
+		c=${raw#*,}
+		c=${c%%,*}
+		if [ "$c" = 1 ] || [ "$c" = 2 ]; then CELLS=$c; fi
+		;;
+	esac
+	[ -z "$CELLS" ] && CELLS=2
+	case "$PLAT" in
+	canoe | sun | moon) PROFILE=sm8850 ;;
+	*) PROFILE=legacy ;;
+	esac
+	# 默认: 旧 150W 平台 (双电芯, 15 档, 约 10W/档)
+	MAX_LEVEL=15
+	MAX_W=150
+	MIN_W=5
+	PRESETS="10 20 30 50 80"
+	# SM8850 单电芯: 内核 SVOOC_1_0 表 14 档 (1-3→2A, 4→3A, 5→4A … 11→10A … 14→12.6A)
+	# 10V 下 11 档≈100W，按 100W 平台封顶 (本机 PLR110 为 100W 单电芯)
+	if [ "$PROFILE" = sm8850 ] && [ "$CELLS" = 1 ]; then
+		MAX_LEVEL=11
+		MAX_W=100
+		MIN_W=20
+		PRESETS="20 30 50 80 100"
+	fi
+}
+
+# 档位 → 估算功率 (W)。依据内核 current_level 表，以 10V 适配器电压估算，实际以实测为准
+level_w() {
+	local l="${1:-0}"
+	case "$l" in '' | *[!0-9]*) printf '0'; return 0 ;; esac
+	if [ "${PROFILE:-legacy}" = sm8850 ] && [ "${CELLS:-2}" = 1 ]; then
+		# SVOOC_1_0: 1-3→2000mA, 4→3000, 5→4000 … 11→10000 … 14→12600
+		case "$l" in
+		0) printf '0' ;;
+		1 | 2 | 3) printf '20' ;;
+		4) printf '30' ;;
+		5) printf '40' ;;
+		6) printf '50' ;;
+		7) printf '60' ;;
+		8) printf '70' ;;
+		9) printf '80' ;;
+		10) printf '90' ;;
+		11) printf '100' ;;
+		12) printf '110' ;;
+		13) printf '120' ;;
+		14) printf '126' ;;
+		*) printf '%s' $((l * 10)) ;;
+		esac
+	else
+		printf '%s' $((l * 10))
+	fi
+}
+
+# 目标功率 → 档位: 取估算功率不超过目标的最高档 (至少 1 档)
+w_to_level() {
+	local w="${1:-0}" i=1 best=1 lw
+	case "$w" in '' | *[!0-9]*) w=0 ;; esac
+	while [ "$i" -le "$MAX_LEVEL" ]; do
+		lw=$(level_w "$i")
+		if [ "$lw" -le "$w" ]; then
+			best=$i
+		else
+			break
+		fi
+		i=$((i + 1))
+	done
+	printf '%s' "$best"
+}
+
+# ---------------------------------------------------------------- 配置
+cfg_defaults() {
+	mkdir -p "$DATA" 2>/dev/null
+	cat >"$CONF" <<'EOF'
+# ChargeLimit 配置文件（改动后 1-2 秒内自动生效，也可执行 chargelimit restart）
+# ENABLED: 1=启用功率限制  0=关闭（恢复原厂满速）
+ENABLED=1
+# LIMIT_W: 目标充电功率（瓦）。范围随平台: 旧 150W 平台 5-150，100W 单电芯平台 20-100。
+#          档位按内核档位-电流表换算（150W 约 10W/档；100W 单电芯 1 档≈20W … 11 档≈100W）
+LIMIT_W=30
+# LEVEL: 手动指定 cool_down 档位（1-15，100W 单电芯平台 1-11）。留空 = 按 LIMIT_W 自动计算
+LEVEL=
+# SOC_LIMIT: 充电上限百分比（0=关闭）。例如 80 = 充到 80% 停止，回落到 77% 恢复
+SOC_LIMIT=0
+SOC_RESUME_GAP=3
+# POLL: 守护进程轮询间隔（秒）
+POLL=2
+# APPLY_BCC / BCC_MA: 实验性，额外写 bcc_current（mA）限制快充电流，默认关闭
+APPLY_BCC=0
+BCC_MA=0
+# HTTP_PORT: 本机网页控制台端口（仅监听 127.0.0.1），0 = 关闭网页界面
+HTTP_PORT=8899
+EOF
+}
+
+ensure_dirs() {
+	[ -d "$DATA" ] || mkdir -p "$DATA" 2>/dev/null
+	[ -f "$CONF" ] || cfg_defaults
+}
+
+load_cfg() {
+	ENABLED=1
+	LIMIT_W=30
+	LEVEL=""
+	SOC_LIMIT=0
+	SOC_RESUME_GAP=3
+	POLL=2
+	APPLY_BCC=0
+	BCC_MA=0
+	HTTP_PORT=8899
+	[ -f "$CONF" ] || return 0
+	while IFS='=' read -r k v; do
+		case "$k" in '' | '#'*) continue ;; esac
+		v=${v%%#*}
+		v=$(printf '%s' "$v" | tr -d ' \t\r')
+		case "$k" in
+		ENABLED | LIMIT_W | SOC_LIMIT | SOC_RESUME_GAP | POLL | APPLY_BCC | BCC_MA | HTTP_PORT)
+			if is_num "$v"; then eval "$k=\$v"; fi
+			;;
+		LEVEL)
+			if is_num "$v" && [ "$v" -ge 1 ] && [ "$v" -le "$MAX_LEVEL" ]; then
+				LEVEL=$v
+			else
+				LEVEL=""
+			fi
+			;;
+		esac
+	done <"$CONF"
+	[ "$ENABLED" != 1 ] && ENABLED=0
+	[ "$LIMIT_W" -lt "$MIN_W" ] && LIMIT_W=$MIN_W
+	[ "$LIMIT_W" -gt "$MAX_W" ] && LIMIT_W=$MAX_W
+	[ "$SOC_LIMIT" -gt 100 ] && SOC_LIMIT=100
+	[ "$SOC_RESUME_GAP" -lt 1 ] && SOC_RESUME_GAP=1
+	[ "$SOC_RESUME_GAP" -gt 20 ] && SOC_RESUME_GAP=20
+	[ "$POLL" -lt 1 ] && POLL=1
+	[ "$POLL" -gt 60 ] && POLL=60
+	[ "$APPLY_BCC" != 1 ] && APPLY_BCC=0
+	[ "$BCC_MA" -gt 12500 ] && BCC_MA=12500
+	if [ "$HTTP_PORT" -gt 65535 ]; then HTTP_PORT=8899; fi
+	return 0
+}
+
+cfg_set() {
+	local k="$1" v="$2" tmp="$CONF.tmp"
+	ensure_dirs
+	if grep -q "^$k=" "$CONF" 2>/dev/null; then
+		sed "s|^$k=.*|$k=$v|" "$CONF" >"$tmp" 2>/dev/null && mv "$tmp" "$CONF" 2>/dev/null
+	else
+		printf '%s=%s\n' "$k" "$v" >>"$CONF"
+	fi
+	load_cfg
+}
+
+target_level() {
+	if [ -n "$LEVEL" ]; then
+		printf '%s' "$LEVEL"
+		return 0
+	fi
+	w_to_level "$LIMIT_W"
+}
+
+# ---------------------------------------------------------------- 实时读数
+temp_txt() {
+	printf '%d.%d' $((TEMP10 / 10)) $((TEMP10 % 10))
+}
+
+# 解析 oplus battery_log_content（字段名来自 battery_log_head），输出 "ibat ibus vbus"
+# 单位: mA / mA / mV。部分平台快充时 power_supply 的 current_now 可能为 0，用它兜底。
+battlog_read() {
+	local head="$OP/battery/battery_log_head" content="$OP/battery/battery_log_content"
+	[ -r "$head" ] && [ -r "$content" ] || return 1
+	awk -F, '
+		NR==1 { for (i=1;i<=NF;i++) { gsub(/\r/,"",$i); idx[$i]=i } next }
+		NR==2 {
+			gsub(/\r/,"",$0)
+			ibat = (idx["ibat_ma"]>0) ? $(idx["ibat_ma"]) : ""
+			ibus = (idx["wired_ibus_ma"]>0) ? $(idx["wired_ibus_ma"]) : ""
+			vbus = (idx["wired_vbus_mv"]>0) ? $(idx["wired_vbus_mv"]) : ""
+			print ibat, ibus, vbus
+		}' "$head" "$content" 2>/dev/null
+}
+
+live_read() {
+	ST=$(cat "$BATT/status" 2>/dev/null | tr -d ' \r\n')
+	CAP=$(read_int "$BATT/capacity"); [ -z "$CAP" ] && CAP=0
+	TEMP10=$(read_int "$BATT/temp"); [ -z "$TEMP10" ] && TEMP10=0
+	VNOW=$(read_int "$BATT/voltage_now"); [ -z "$VNOW" ] && VNOW=0
+	INOW=$(read_int "$BATT/current_now"); [ -z "$INOW" ] && INOW=0
+	INOW_RAW=$INOW
+	USBON=$(read_int "$USB/online"); [ -z "$USBON" ] && USBON=0
+	COOLV=$(read_int "$COOL")
+	MMIV=$(read_int "$MMI")
+	BCCV=$(read_int "$BCC")
+	VOOC=$(read_int "$OP/battery/voocchg_ing"); [ -z "$VOOC" ] && VOOC=0
+	FAST=$(read_int "$OP/battery/fast_charge"); [ -z "$FAST" ] && FAST=0
+
+	# battery_log_content 兜底源 (ibat_ma / wired_ibus_ma / wired_vbus_mv)
+	BLOG_IBAT=""
+	BLOG_IBUS=""
+	BLOG_VBUS=""
+	_bl=$(battlog_read)
+	if [ -n "$_bl" ]; then
+		set -- $_bl
+		BLOG_IBAT=${1:-}
+		BLOG_IBUS=${2:-}
+		BLOG_VBUS=${3:-}
+	fi
+	is_num "$BLOG_IBAT" || BLOG_IBAT=""
+	is_num "$BLOG_IBUS" || BLOG_IBUS=""
+	is_num "$BLOG_VBUS" || BLOG_VBUS=""
+
+	# 电芯数: aging_ffc_data 第 2 个字段 (0,2,...)，取不到按双电芯
+	CELLS=""
+	raw=$(cat "$AGING" 2>/dev/null | tr -d ' \r\n')
+	case "$raw" in
+	*,*,*)
+		c=${raw#*,}
+		c=${c%%,*}
+		if [ "$c" = 1 ] || [ "$c" = 2 ]; then CELLS=$c; fi
+		;;
+	esac
+	[ -z "$CELLS" ] && CELLS=2
+
+	# 电池电流: current_now 为 0（或明显异常偏小）时回退 battery_log 的 ibat_ma
+	BATT_SRC="current_now"
+	_abs_inow=${INOW#-}
+	case "$_abs_inow" in '' | *[!0-9]*) _abs_inow=0 ;; esac
+	_abs_blog=${BLOG_IBAT#-}
+	case "$_abs_blog" in '' | *[!0-9]*) _abs_blog=0 ;; esac
+	if [ "$_abs_inow" = 0 ] || { [ "$_abs_inow" -lt 50 ] && [ "$_abs_blog" -gt 500 ]; }; then
+		if [ "$_abs_blog" -gt 0 ]; then
+			INOW=$BLOG_IBAT
+			BATT_SRC="battery_log"
+		fi
+	fi
+
+	# 电池侧功率 = |电流| * 电压 * 电芯数
+	ima=${INOW#-}
+	ima=${ima#+}
+	case "$ima" in '' | *[!0-9]*) ima=0 ;; esac
+	mv=$((VNOW / 1000))
+	PW_MW=$((ima * mv * CELLS / 1000))
+	PW_TXT=$(printf '%d.%d' $((PW_MW / 1000)) $((PW_MW % 1000 / 100)))
+
+	# 充电器输入侧（优先 USB psy，µV / µA）
+	UVIN=$(read_int "$USB/voltage_now"); [ -z "$UVIN" ] && UVIN=0
+	UAIN=$(read_int "$USB/current_now"); [ -z "$UAIN" ] && UAIN=0
+	UVIN_RAW=$UVIN
+	UAIN_RAW=$UAIN
+	IN_SRC="usb"
+	# USB psy 没有读数（部分平台 SVOOC/私有协议下为 0）→ battery_log 的 vbus/ibus
+	if [ "$UVIN" -le 0 ] || [ "$UAIN" -le 0 ]; then
+		if [ -n "$BLOG_VBUS" ] && [ "$BLOG_VBUS" -gt 0 ]; then
+			if [ "$UVIN" -le 0 ]; then UVIN=$((BLOG_VBUS * 1000)); IN_SRC="battery_log"; fi
+			if [ "$UAIN" -le 0 ] && [ -n "$BLOG_IBUS" ]; then
+				UAIN=$((BLOG_IBUS * 1000))
+				IN_SRC="battery_log"
+			fi
+		fi
+	fi
+	# 仍无读数 → UCSI source psy
+	if [ "$UVIN" -le 0 ] || [ "$UAIN" -le 0 ]; then
+		for _d in "$PS"/ucsi-source-psy-*; do
+			[ -d "$_d" ] || continue
+			_uv=$(read_int "$_d/voltage_now"); [ -z "$_uv" ] && _uv=0
+			_ua=$(read_int "$_d/current_now"); [ -z "$_ua" ] && _ua=0
+			if [ "$_uv" -gt 0 ] && [ "$_ua" -gt 0 ]; then
+				[ "$UVIN" -le 0 ] && UVIN=$_uv
+				[ "$UAIN" -le 0 ] && UAIN=$_ua
+				IN_SRC="ucsi"
+			fi
+			break
+		done
+	fi
+	IN_MW=$(((UVIN / 1000) * (UAIN / 1000) / 1000))
+	[ "$IN_MW" -lt 0 ] && IN_MW=$((-IN_MW))
+	IN_TXT=$(printf '%d.%d' $((IN_MW / 1000)) $((IN_MW % 1000 / 100)))
+	IN_V_TXT=$(printf '%d.%d' $((UVIN / 1000000)) $((UVIN % 1000000 / 100000)))
+	IN_A_TXT=$(printf '%d.%d' $((UAIN / 1000000)) $((UAIN % 1000000 / 100000)))
+	# 输入电流是否真实测得（UFCS / PPS 等协议下 usb psy 可能只有电压、没有电流）
+	IN_MEASURED=0
+	if [ "$UVIN" -gt 0 ] && [ "$UAIN" -gt 0 ]; then IN_MEASURED=1; fi
+	# 未测得时: 用 input_current_limit / current_max 作为限流上限，按 V × 上限 估算输入功率
+	IN_LIM_UA=$(read_int "$USB/input_current_limit"); [ -z "$IN_LIM_UA" ] && IN_LIM_UA=0
+	if [ "$IN_LIM_UA" -le 0 ]; then
+		IN_LIM_UA=$(read_int "$USB/current_max"); [ -z "$IN_LIM_UA" ] && IN_LIM_UA=0
+	fi
+	IN_LIM_A_TXT=""
+	IN_EST_TXT=""
+	if [ "$IN_LIM_UA" -gt 0 ]; then
+		IN_LIM_A_TXT=$(printf '%d.%d' $((IN_LIM_UA / 1000000)) $((IN_LIM_UA % 1000000 / 100000)))
+		if [ "$UVIN" -gt 0 ]; then
+			_emw=$(((UVIN / 1000) * (IN_LIM_UA / 1000) / 1000))
+			IN_EST_TXT=$(printf '%d.%d' $((_emw / 1000)) $((_emw % 1000 / 100)))
+		fi
+	fi
+
+	# 电池健康 / 循环次数（oplus 电量计节点 + 标准 power_supply 节点）
+	OCC=$(read_int "$OP/battery/battery_cc"); [ -z "$OCC" ] && OCC=0
+	OSOH=$(read_int "$OP/battery/battery_soh"); [ -z "$OSOH" ] && OSOH=0
+	OFCC=$(read_int "$OP/battery/battery_fcc"); [ -z "$OFCC" ] && OFCC=0
+	ODESIGN=$(read_int "$OP/battery/design_capacity"); [ -z "$ODESIGN" ] && ODESIGN=0
+	ORM=$(read_int "$OP/battery/battery_rm"); [ -z "$ORM" ] && ORM=0
+	SCYC=$(read_int "$BATT/cycle_count"); [ -z "$SCYC" ] && SCYC=0
+	SHEALTH=$(cat "$BATT/health" 2>/dev/null | tr -d ' \r\n')
+	CAPHEALTH=""
+	if [ "$OFCC" -gt 0 ] && [ "$ODESIGN" -gt 0 ]; then
+		CAPHEALTH=$(printf '%d.%d' $((OFCC * 100 / ODESIGN)) $((OFCC * 1000 / ODESIGN % 10)))
+	fi
+
+	# 平台 / 系统 / 运行环境 / 共存模块
+	PLAT=$(getprop ro.board.platform 2>/dev/null | tr -d ' \r\n')
+	MODEL=$(getprop ro.product.model 2>/dev/null | tr -d ' \r\n')
+	DEVICE=$(getprop ro.product.device 2>/dev/null | tr -d ' \r\n')
+	ANDROID=$(getprop ro.build.version.release 2>/dev/null | tr -d ' \r\n')
+	OSVER=$(getprop ro.build.version.oplusrom 2>/dev/null | tr -d ' \r\n')
+	[ -n "$OSVER" ] || OSVER=$(getprop ro.build.version.opporom 2>/dev/null | tr -d ' \r\n')
+	OSID=$(getprop ro.build.display.id 2>/dev/null | tr -d ' \r\n')
+	BATTTYPE=$(cat "$OP/battery/battery_type" 2>/dev/null | tr -d ' \r\n')
+	case "$PLAT" in
+	canoe | sun | moon) PROFILE=sm8850 ;;
+	*) PROFILE=legacy ;;
+	esac
+	ROOTMGR=""
+	[ -d /data/adb/ksu ] && ROOTMGR=KernelSU
+	[ -z "$ROOTMGR" ] && [ -d /data/adb/magisk ] && ROOTMGR=Magisk
+	[ -z "$ROOTMGR" ] && [ -d /data/adb/ap ] && ROOTMGR=APatch
+	CVCHG=0
+	if pidof cvchg >/dev/null 2>&1 || ps -A 2>/dev/null | grep -q '[c]vchg'; then CVCHG=1; fi
+	VOTEFORCE=0
+	FORCEVAL=0
+	if [ -f "$VOTEDIR/force_active" ]; then
+		VOTEFORCE=$(read_int "$VOTEDIR/force_active"); [ -z "$VOTEFORCE" ] && VOTEFORCE=0
+		FORCEVAL=$(read_int "$VOTEDIR/force_val"); [ -z "$FORCEVAL" ] && FORCEVAL=0
+	fi
+	COOL_ICL=$(cool_icl_ma "$COOLV")
+	COOL_ICL_TXT=""
+	if [ -n "$COOL_ICL" ] && [ "$COOL_ICL" -gt 0 ]; then
+		COOL_ICL_TXT=$(printf '%d.%dA' $((COOL_ICL / 1000)) $((COOL_ICL % 1000 / 100)))
+	fi
+}
+
+# 非私有协议下 cool_down 档位 → 输入电流上限 (mA)
+# 仅 SM8850/ColorOS 16 (canoe) 平台: 实测内核 dmesg cool_down_icl 为 1→1200, 2→1500, 3+→2000
+cool_icl_ma() {
+	local v="${1:-0}"
+	case "$v" in '' | *[!0-9]*) return 0 ;; esac
+	[ "$v" -le 0 ] && return 0
+	case "${PROFILE:-legacy}" in
+	sm8850)
+		case "$v" in
+		1) printf '1200' ;;
+		2) printf '1500' ;;
+		*) printf '2000' ;;
+		esac
+		;;
+	esac
+}
+
+# 充电协议 / 充电器能力
+proto_read() {
+	local raw cur sup usup uraw
+
+	FCT=$(read_int "$OP/usb/fast_chg_type"); [ -z "$FCT" ] && FCT=0
+	PPS=$(read_int "$OP/battery/ppschg_ing"); [ -z "$PPS" ] && PPS=0
+	PPW=$(read_int "$OP/battery/ppschg_power"); [ -z "$PPW" ] && PPW=0
+
+	# qcom usb psy: "Unknown [SDP] DCP CDP ..." 方括号内为当前类型
+	raw=$(cat "$USB/usb_type" 2>/dev/null | tr -d '\r\n')
+	USTYPE_CUR=""
+	USTYPE_SUP=""
+	case "$raw" in
+	*"["*"]"*)
+		USTYPE_CUR=${raw#*[}
+		USTYPE_CUR=${USTYPE_CUR%%]*}
+		sup=${raw#*]}
+		sup=$(printf '%s' "$sup" | tr -d '[]' | tr -s ' ' '/' | sed 's|^/||; s|/$||; s|Unknown/||')
+		USTYPE_SUP=$sup
+		;;
+	esac
+
+	# UCSI psy: "[C] PD PD_PPS" 方括号内为当前类型
+	uraw=$(cat "$PS"/ucsi-source-psy-*/usb_type 2>/dev/null | head -n 1 | tr -d '\r\n')
+	UCSI_CUR=""
+	UCSI_SUP=""
+	case "$uraw" in
+	*"["*"]"*)
+		UCSI_CUR=${uraw#*[}
+		UCSI_CUR=${UCSI_CUR%%]*}
+		usup=${uraw#*]}
+		usup=$(printf '%s' "$usup" | tr -d '[]' | tr -s ' ' '/' | sed 's|^/||; s|/$||')
+		UCSI_SUP=$usup
+		;;
+	esac
+
+	USBVM=$(read_int "$USB/voltage_max"); [ -z "$USBVM" ] && USBVM=0
+	USBIM=$(read_int "$USB/current_max"); [ -z "$USBIM" ] && USBIM=0
+	CAP_MW=$(((USBVM / 1000) * (USBIM / 1000) / 1000))
+	CAP_TXT=$(printf '%d.%d' $((CAP_MW / 1000)) $((CAP_MW % 1000 / 100)))
+	CAP_V_TXT=$(printf '%d.%d' $((USBVM / 1000000)) $((USBVM % 1000000 / 100000)))
+	CAP_A_TXT=$(printf '%d.%d' $((USBIM / 1000000)) $((USBIM % 1000000 / 100000)))
+
+	# 协议判定：oplus fast_chg_type 枚举 0 默认/未知 1 VOOC 2 SuperVOOC 3 PD 4 QC 5 PPS 6 UFCS 7 PE+2.0
+	PROTO=""
+	PROTO_CLASS=""
+	PROTO_KEY="none"
+	if [ "$FCT" = 1 ]; then
+		PROTO="VOOC 闪充"
+		PROTO_CLASS="私有协议"
+		PROTO_KEY="vooc"
+	elif [ "$FCT" = 2 ] || [ "$VOOC" = 1 ]; then
+		PROTO="SuperVOOC 超级闪充"
+		PROTO_CLASS="私有协议"
+		PROTO_KEY="svooc"
+	elif [ "$FCT" = 5 ] || [ "$PPS" = 1 ]; then
+		PROTO="PPS 可编程电源"
+		PROTO_CLASS="公共协议 (PD)"
+		PROTO_KEY="pps"
+		[ "$PPS" = 1 ] && PROTO="PPS 可编程电源（充电中）"
+	elif [ "$FCT" = 3 ]; then
+		PROTO="USB PD"
+		PROTO_CLASS="公共协议"
+		PROTO_KEY="pd"
+	elif [ "$FCT" = 4 ]; then
+		PROTO="QC 快充"
+		PROTO_CLASS="公共协议"
+		PROTO_KEY="qc"
+	elif [ "$FCT" = 6 ]; then
+		PROTO="UFCS 融合快充"
+		PROTO_CLASS="公共协议"
+		PROTO_KEY="ufcs"
+	elif [ "$FCT" = 7 ]; then
+		PROTO="PE+ 2.0"
+		PROTO_CLASS="公共协议"
+		PROTO_KEY="pe"
+	elif [ "$USTYPE_CUR" = "PD" ] || [ "$USTYPE_CUR" = "PD_PPS" ] || [ "$USTYPE_CUR" = "PD_DRP" ]; then
+		PROTO="USB PD"
+		PROTO_CLASS="公共协议"
+		PROTO_KEY="pd"
+		[ "$USTYPE_CUR" = "PD_PPS" ] && PROTO="USB PD PPS"
+	elif [ "$USTYPE_CUR" = "SDP" ]; then
+		PROTO="USB SDP（电脑 / 弱充电口）"
+		PROTO_CLASS="标准 USB"
+		PROTO_KEY="sdp"
+	elif [ "$USTYPE_CUR" = "DCP" ]; then
+		PROTO="USB DCP（普通充电头）"
+		PROTO_CLASS="标准 USB"
+		PROTO_KEY="dcp"
+	elif [ "$USTYPE_CUR" = "CDP" ]; then
+		PROTO="USB CDP"
+		PROTO_CLASS="标准 USB"
+		PROTO_KEY="cdp"
+	elif [ -n "$USTYPE_CUR" ]; then
+		PROTO="USB $USTYPE_CUR"
+		PROTO_CLASS="标准 USB"
+		PROTO_KEY="other"
+	elif [ "$USBON" = 1 ]; then
+		PROTO="标准充电（未识别到快充协议）"
+		PROTO_CLASS="标准 USB"
+		PROTO_KEY="std"
+	else
+		PROTO="未连接充电器"
+		PROTO_CLASS=""
+		PROTO_KEY="none"
+	fi
+
+	# 充电器档位 / 能力说明
+	GEAR=""
+	GEAR_SHORT=""
+	case "$PROTO_KEY" in
+	svooc)
+		if [ "${PROFILE:-legacy}" = sm8850 ] && [ "${CELLS:-2}" = 1 ]; then
+			GEAR="${MAX_LEVEL} 档可调（${MAX_W}W 平台 · 单电芯，1 档≈$(level_w 1)W … ${MAX_LEVEL} 档≈${MAX_W}W，估算）"
+			GEAR_SHORT="${MAX_LEVEL} 档 · 约 $(level_w 1)W 起"
+		else
+			GEAR="15 档可调（150W 平台 · 双电芯，约 10W/档：1 档≈10W … 15 档≈150W）"
+			GEAR_SHORT="15 档 · 约 10W/档"
+		fi
+		;;
+	vooc)
+		GEAR="VOOC 多档调流（私有档位）"
+		GEAR_SHORT="VOOC 私有档位"
+		;;
+	*)
+		if [ "$USBVM" -gt 0 ] && [ "$USBIM" -gt 0 ]; then
+			GEAR="当前协商上限 ${CAP_V_TXT}V × ${CAP_A_TXT}A ≈ ${CAP_TXT}W"
+			GEAR_SHORT="${CAP_V_TXT}V/${CAP_A_TXT}A ≈ ${CAP_TXT}W"
+			[ -n "$UCSI_SUP" ] && GEAR="$GEAR · 端口支持 ${UCSI_SUP}"
+		elif [ -n "$UCSI_SUP" ]; then
+			GEAR="端口支持 ${UCSI_SUP}"
+			GEAR_SHORT="$UCSI_SUP"
+		fi
+		;;
+	esac
+}
+
+# 当前目标档位估算功率（瓦）
+est_w() {
+	level_w "$(target_level)"
+}
+
+# ---------------------------------------------------------------- 充电时间预估
+# 守护进程维护最近约 45 秒的电池电流 EMA（mA，取绝对值），用于平滑 UFCS/PPS 的电流波动
+ema_update() {
+	local now old ts dt new
+	now=$(date +%s 2>/dev/null); is_num "$now" || now=0
+	if [ "$ST" != "Charging" ] || [ "${ima:-0}" -le 0 ]; then
+		if [ "$(state_get ema_ibat)" != 0 ]; then
+			state_set ema_ibat 0
+			state_set ema_ts "$now"
+		fi
+		return 0
+	fi
+	old=$(state_get ema_ibat); is_num "$old" || old=0
+	ts=$(state_get ema_ts); is_num "$ts" || ts=0
+	dt=$((now - ts))
+	if [ "$old" -le 0 ] || [ "$dt" -le 0 ] || [ "$dt" -gt 180 ]; then
+		new=$ima
+	else
+		new=$((old + (ima - old) * dt / (45 + dt)))
+		[ "$new" -lt 1 ] && new=1
+	fi
+	state_set ema_ibat "$new"
+	state_set ema_ts "$now"
+}
+
+# 当前用于估算的平均充电电流（mA）；EMA 过期或未充电时退回瞬时值
+eta_avg_ma() {
+	local now ts e
+	if [ "$ST" != "Charging" ] || [ "${ima:-0}" -le 0 ]; then
+		printf '0'
+		return 0
+	fi
+	now=$(date +%s 2>/dev/null); is_num "$now" || now=0
+	e=$(state_get ema_ibat); ts=$(state_get ema_ts)
+	if is_num "$e" && [ "$e" -gt 0 ] && is_num "$ts" && [ $((now - ts)) -le 120 ]; then
+		printf '%s' "$e"
+	else
+		printf '%s' "$ima"
+	fi
+}
+
+# 估算充到 target_pct 所需分钟数: -1=已到达, 0=无法估算, >0=分钟
+# 用显示电量 CAP 与满充容量 fcc 计算需补电量（不用 battery_rm：SM8850 上其量纲与 battery_fcc 不一致）
+calc_eta_min() {
+	local tgt="${1:-0}" avg="${2:-0}" fcc cur remain
+	[ "$ST" = "Charging" ] || { printf '0'; return 0; }
+	is_num "$tgt" && is_num "$avg" && [ "$avg" -gt 0 ] || { printf '0'; return 0; }
+	fcc=${OFCC:-0}; [ "$fcc" -le 0 ] && fcc=${ODESIGN:-0}
+	[ "$fcc" -gt 0 ] || { printf '0'; return 0; }
+	cur=${CAP:-0}; is_num "$cur" || cur=0
+	remain=$(((tgt - cur) * fcc / 100))
+	if [ "$remain" -le 0 ]; then
+		printf '%s' '-1'
+		return 0
+	fi
+	printf '%s' $(((remain * 60 + avg - 1) / avg))
+}
+
+# 分钟数 → "HH:MM"（跨天加 "次日 "）；<=0 输出空
+eta_clock() {
+	local m="${1:-0}" hh mm now_min tm day
+	is_num "$m" && [ "$m" -gt 0 ] || { printf ''; return 0; }
+	hh=$(date +%H 2>/dev/null); mm=$(date +%M 2>/dev/null)
+	is_num "$hh" || hh=0; is_num "$mm" || mm=0
+	hh=${hh#0}; [ -z "$hh" ] && hh=0
+	mm=${mm#0}; [ -z "$mm" ] && mm=0
+	now_min=$((hh * 60 + mm))
+	tm=$((now_min + m))
+	day=$((tm / 1440))
+	tm=$((tm % 1440))
+	if [ "$day" -gt 0 ]; then
+		printf '次日 %02d:%02d' $((tm / 60)) $((tm % 60))
+	else
+		printf '%02d:%02d' $((tm / 60)) $((tm % 60))
+	fi
+}
+
+fmt_dur() {
+	local m="${1:-0}"
+	if [ "$m" -lt 0 ]; then
+		printf '已到达'
+	elif [ "$m" -le 0 ]; then
+		printf '—'
+	elif [ "$m" -lt 60 ]; then
+		printf '约 %d 分钟' "$m"
+	else
+		printf '约 %d 小时 %d 分钟' $((m / 60)) $((m % 60))
+	fi
+}
+
+# 文本摘要：充到 80% / 上限 / 充满 的预估时间（未充电或无电流读数时输出空）
+eta_line() {
+	local avg e80 e100 esoc c out
+	[ "$ST" = "Charging" ] || { printf ''; return 0; }
+	avg=$(eta_avg_ma)
+	[ "${avg:-0}" -gt 0 ] || { printf ''; return 0; }
+	e80=$(calc_eta_min 80 "$avg")
+	e100=$(calc_eta_min 100 "$avg")
+	out=""
+	if [ "$SOC_LIMIT" -gt 0 ] && [ "$SOC_LIMIT" -lt 100 ]; then
+		if [ "$SOC_LIMIT" -ge 80 ]; then
+			out="充到 80% $(fmt_dur "$e80")"
+			if [ "$e80" -gt 0 ]; then c=$(eta_clock "$e80"); [ -n "$c" ] && out="$out（$c）"; fi
+			out="$out · "
+		fi
+		esoc=$(calc_eta_min "$SOC_LIMIT" "$avg")
+		out="${out}充到上限 ${SOC_LIMIT}% $(fmt_dur "$esoc")"
+		if [ "$esoc" -gt 0 ]; then c=$(eta_clock "$esoc"); [ -n "$c" ] && out="$out（$c）"; fi
+	else
+		out="充到 80% $(fmt_dur "$e80")"
+		if [ "$e80" -gt 0 ]; then c=$(eta_clock "$e80"); [ -n "$c" ] && out="$out（$c）"; fi
+		out="$out · 充满 100% $(fmt_dur "$e100")"
+		if [ "$e100" -gt 0 ]; then c=$(eta_clock "$e100"); [ -n "$c" ] && out="$out（$c）"; fi
+	fi
+	printf '%s' "$out"
+}
+
+json_esc() {
+	printf '%s' "$1" | tr -d '"\\' | tr '\n\r\t' '   '
+}
+
+json_print() {
+	load_cfg
+	live_read
+	proto_read
+	local l charging stopped manual est fv kc fo of lk ecw avg e80 e100 esoc
+	l=$(target_level)
+	charging=0
+	[ "$ST" = "Charging" ] && charging=1
+	stopped=$(state_get stopped); [ "$stopped" = 1 ] || stopped=0
+	manual=0; [ -n "$LEVEL" ] && manual=1
+	est=$(est_w)
+	ecw=$(level_w "${COOLV:-0}")
+	avg=$(eta_avg_ma)
+	e80=$(calc_eta_min 80 "$avg")
+	e100=$(calc_eta_min 100 "$avg")
+	esoc=0
+	if [ "$SOC_LIMIT" -gt 0 ] && [ "$SOC_LIMIT" -lt 100 ]; then
+		esoc=$(calc_eta_min "$SOC_LIMIT" "$avg")
+	fi
+	fv=$(state_get foreign); is_num "$fv" || fv=0
+	kc=$(state_get kernel_cap); is_num "$kc" || kc=0
+	fo=$(state_get forced); is_num "$fo" || fo=0
+	of=$(state_get our_force); is_num "$of" || of=0
+	lk=0
+	if [ "$VOTEFORCE" = 1 ] && [ "$FORCEVAL" = "$l" ] && [ "$of" = "$l" ]; then lk=1; fi
+	printf '{'
+	printf '"ver":"%s",' "$VER"
+	printf '"enabled":%s,' "$ENABLED"
+	printf '"limit_w":%s,' "$LIMIT_W"
+	printf '"level":%s,' "$l"
+	printf '"level_manual":%s,' "$manual"
+	printf '"est_w":%s,' "$est"
+	printf '"est_cur_w":%s,' "$ecw"
+	printf '"max_w":%s,' "$MAX_W"
+	printf '"min_w":%s,' "$MIN_W"
+	printf '"max_level":%s,' "$MAX_LEVEL"
+	printf '"presets":"%s",' "$(printf '%s' "$PRESETS" | tr ' ' ',')"
+	printf '"level_table":"'
+	_li=1
+	while [ "$_li" -le "$MAX_LEVEL" ]; do
+		[ "$_li" -gt 1 ] && printf ','
+		printf '%s' "$(level_w "$_li")"
+		_li=$((_li + 1))
+	done
+	printf '",'
+	printf '"soc_limit":%s,' "$SOC_LIMIT"
+	printf '"soc_gap":%s,' "$SOC_RESUME_GAP"
+	printf '"soc_stopped":%s,' "$stopped"
+	printf '"status":"%s",' "$(json_esc "$ST")"
+	printf '"charging":%s,' "$charging"
+	printf '"cap":%s,' "$CAP"
+	printf '"temp":"%s",' "$(temp_txt)"
+	printf '"volts":"%s",' "$(printf '%d.%d' $((VNOW / 1000000)) $((VNOW % 1000000 / 100000)))"
+	printf '"amps":"%s",' "$(printf '%d.%d' $((ima / 1000)) $((ima % 1000 / 100)))"
+	printf '"power":"%s",' "$PW_TXT"
+	printf '"cells":%s,' "$CELLS"
+	printf '"platform":"%s",' "$PROFILE"
+	printf '"board":"%s",' "$(json_esc "$PLAT")"
+	printf '"model":"%s",' "$(json_esc "$MODEL")"
+	printf '"device":"%s",' "$(json_esc "$DEVICE")"
+	printf '"android":"%s",' "$(json_esc "$ANDROID")"
+	printf '"osver":"%s",' "$(json_esc "$OSVER")"
+	printf '"osid":"%s",' "$(json_esc "$OSID")"
+	printf '"batt_type":"%s",' "$(json_esc "$BATTTYPE")"
+	printf '"root":"%s",' "$(json_esc "$ROOTMGR")"
+	printf '"cvchg":%s,' "$CVCHG"
+	printf '"voteforce":%s,' "$VOTEFORCE"
+	printf '"forceval":%s,' "$FORCEVAL"
+	printf '"cool_icl":%s,' "${COOL_ICL:-0}"
+	printf '"cool_icl_txt":"%s",' "$(json_esc "$COOL_ICL_TXT")"
+	printf '"soh":%s,' "$OSOH"
+	printf '"cycle_count":%s,' "$OCC"
+	printf '"fcc":%s,' "$OFCC"
+	printf '"design_cap":%s,' "$ODESIGN"
+	printf '"cap_health":"%s",' "$CAPHEALTH"
+	printf '"sys_cycle":%s,' "$SCYC"
+	printf '"sys_health":"%s",' "$(json_esc "$SHEALTH")"
+	printf '"in_volts":"%s",' "$IN_V_TXT"
+	printf '"in_amps":"%s",' "$IN_A_TXT"
+	printf '"in_power":"%s",' "$IN_TXT"
+	printf '"in_measured":%s,' "${IN_MEASURED:-0}"
+	printf '"in_limit":"%s",' "$IN_LIM_A_TXT"
+	printf '"in_est_power":"%s",' "$IN_EST_TXT"
+	printf '"batt_src":"%s",' "${BATT_SRC:-current_now}"
+	printf '"in_src":"%s",' "${IN_SRC:-usb}"
+	printf '"avg_ma":"%s",' "$(printf '%d.%d' $((avg / 1000)) $((avg % 1000 / 100)))"
+	printf '"eta_80_min":%s,' "$e80"
+	printf '"eta_80_at":"%s",' "$(eta_clock "$e80")"
+	printf '"eta_100_min":%s,' "$e100"
+	printf '"eta_100_at":"%s",' "$(eta_clock "$e100")"
+	printf '"eta_soc_limit":%s,' "$SOC_LIMIT"
+	printf '"eta_soc_min":%s,' "$esoc"
+	printf '"eta_soc_at":"%s",' "$(eta_clock "$esoc")"
+	printf '"proto":"%s",' "$(json_esc "$PROTO")"
+	printf '"proto_class":"%s",' "$(json_esc "$PROTO_CLASS")"
+	printf '"proto_key":"%s",' "$PROTO_KEY"
+	printf '"usb_cur":"%s",' "$(json_esc "$USTYPE_CUR")"
+	printf '"usb_sup":"%s",' "$(json_esc "$USTYPE_SUP")"
+	printf '"ucsi_cur":"%s",' "$(json_esc "$UCSI_CUR")"
+	printf '"ucsi_sup":"%s",' "$(json_esc "$UCSI_SUP")"
+	printf '"gear":"%s",' "$(json_esc "$GEAR")"
+	printf '"gear_short":"%s",' "$(json_esc "$GEAR_SHORT")"
+	printf '"cool":%s,' "${COOLV:-0}"
+	printf '"mmi":%s,' "${MMIV:-0}"
+	printf '"vooc":%s,' "$VOOC"
+	printf '"fast":%s,' "$FAST"
+	printf '"fct":%s,' "$FCT"
+	printf '"pps":%s,' "$PPS"
+	printf '"foreign":%s,' "$fv"
+	printf '"kernel_cap":%s,' "$kc"
+	printf '"forced":%s,' "$fo"
+	printf '"locked":%s,' "$lk"
+	printf '"lock_cap":%s,' "$([ -d "$VOTEDIR" ] && echo 1 || echo 0)"
+	printf '"our_force":%s,' "$of"
+	printf '"port":%s' "$HTTP_PORT"
+	printf '}\n'
+}
+
+# ---------------------------------------------------------------- 描述更新
+set_desc() {
+	local f="$MODDIR/module.prop" tmp="$MODDIR/module.prop.tmp" d
+	[ -f "$f" ] || return 0
+	d="description=安如磐石｜$1"
+	awk -v d="$d" 'BEGIN{done=0} /^description=/{print d; done=1; next} {print} END{if(!done) print d}' "$f" >"$tmp" 2>/dev/null &&
+		mv "$tmp" "$f" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+}
+
+build_desc() {
+	if [ "$ENABLED" != 1 ]; then
+		printf '已关闭 · 原厂充电 · 电量 %s%%' "$CAP"
+		return 0
+	fi
+	local l
+	l=$(target_level)
+	if [ "$(state_get stopped)" = 1 ]; then
+		printf '已到上限 %s%% · 当前 %s%% · 停止充电中' "$SOC_LIMIT" "$CAP"
+		return 0
+	fi
+	if [ "$ST" = "Charging" ]; then
+		_desc_avg=$(eta_avg_ma)
+		_desc_e80=$(calc_eta_min 80 "$_desc_avg")
+		if [ "$_desc_e80" -gt 0 ] && [ "$_desc_e80" -lt 60 ]; then
+			_desc_eta=$(printf ' · 80%% 约%d分钟' "$_desc_e80")
+		elif [ "$_desc_e80" -ge 60 ]; then
+			_desc_eta=$(printf ' · 80%% 约%d时%d分' $((_desc_e80 / 60)) $((_desc_e80 % 60)))
+		else
+			_desc_eta=""
+		fi
+		printf '限制中 · 目标 %sW(档%s) · 实测 %sW · %s%% %s℃%s' "$LIMIT_W" "$l" "$PW_TXT" "$CAP" "$(temp_txt)" "$_desc_eta"
+	else
+		printf '待机 · 目标 %sW(档%s) · 电量 %s%% · 未在充电' "$LIMIT_W" "$l" "$CAP"
+	fi
+}
+
+# ---------------------------------------------------------------- 核心执行
+restore_bcc() {
+	local orig b
+	[ "$(state_get bcc_written)" = 1 ] || return 0
+	orig=$(orig_get bcc_raw)
+	if is_num "$orig" && [ "$orig" -gt 0 ]; then
+		b=$((orig / 100))
+		write_sys "$BCC" "$b"
+	fi
+	state_set bcc_written 0
+	log_msg "bcc_current 已还原"
+}
+
+# COOL_DOWN 强制锁：写 force_val 后再写 force_active=1，内核 votable 会以 force_val 为准，
+# 其它投票者（SMART_CHG 的 normal_cool_down 等）的投票不再改变实际 cool_down。
+force_on() {
+	local lv="$1" fa
+	[ -d "$VOTEDIR" ] || return 1
+	printf '%s\n' "$lv" >"$VOTEDIR/force_val" 2>/dev/null || return 1
+	# 先 0 后 1：确保 vote callback 以新的 force_val 生效（只写 force_val 不会触发回调）
+	printf '0\n' >"$VOTEDIR/force_active" 2>/dev/null
+	printf '1\n' >"$VOTEDIR/force_active" 2>/dev/null || return 1
+	fa=$(read_int "$VOTEDIR/force_active"); [ "$fa" = 1 ] || return 1
+	state_set our_force "$lv"
+	return 0
+}
+
+force_off() {
+	local of
+	of=$(state_get our_force); is_num "$of" || of=0
+	[ "$of" != 0 ] || return 0
+	[ -d "$VOTEDIR" ] && printf '0\n' >"$VOTEDIR/force_active" 2>/dev/null
+	state_set our_force 0
+	return 0
+}
+
+# 单次执行（CLI 与守护进程共用）；调用前需 load_cfg + live_read
+enforce_pass() {
+	local l cur lw rb stopped
+
+	# 1) 关闭状态：还原我们写过的节点
+	if [ "$ENABLED" != 1 ]; then
+		force_off
+		lw=$(state_get last_written)
+		if [ -n "$lw" ] && [ "$lw" != 0 ]; then
+			cur=$(read_int "$COOL")
+			if [ "$cur" = "$lw" ]; then
+				write_sys "$COOL" 0
+				log_msg "已关闭功率限制: cool_down $lw -> 0"
+			fi
+			state_set last_written 0
+		fi
+		state_set foreign 0
+		state_set kernel_cap 0
+		state_set forced 0
+		if [ "$(state_get stopped)" = 1 ]; then
+			write_sys "$MMI" 1
+			state_set stopped 0
+			log_msg "已关闭充电上限: mmi_charging_enable -> 1"
+		fi
+		restore_bcc
+		return 0
+	fi
+
+	# 2) 充电上限（SOC 停充）
+	stopped=$(state_get stopped)
+	if [ "$SOC_LIMIT" -gt 0 ]; then
+		if [ "$stopped" != 1 ]; then
+			if [ "$USBON" = 1 ] && [ "$CAP" -ge "$SOC_LIMIT" ] && { [ "$ST" = "Charging" ] || [ "$ST" = "Full" ]; }; then
+				if write_sys "$MMI" 0; then
+					state_set stopped 1
+					stopped=1
+					log_msg "电量 $CAP% ≥ 上限 $SOC_LIMIT%，已停止充电"
+				fi
+			fi
+		else
+			if [ "$USBON" != 1 ]; then
+				write_sys "$MMI" 1
+				state_set stopped 0
+				stopped=0
+				log_msg "检测到已拔线，充电开关复位为 1"
+			elif [ "$CAP" -le $((SOC_LIMIT - SOC_RESUME_GAP)) ]; then
+				write_sys "$MMI" 1
+				state_set stopped 0
+				stopped=0
+				log_msg "电量 $CAP% ≤ $((SOC_LIMIT - SOC_RESUME_GAP))%，恢复充电"
+			fi
+		fi
+	else
+		if [ "$stopped" = 1 ]; then
+			write_sys "$MMI" 1
+			state_set stopped 0
+			stopped=0
+			log_msg "充电上限已关闭，恢复充电"
+		fi
+	fi
+
+	# 3) 功率限制（仅充电中）
+	l=$(target_level)
+	# 目标档位变化（用户调功率/手动档位）时清掉旧的限流记录，否则会把我们之前
+	# 写入的低档位误判成内核施加的更严格上限，导致调高功率后升不上去。
+	prev=$(state_get prev_target); is_num "$prev" || prev=0
+	if [ "$prev" != "$l" ]; then
+		state_set prev_target "$l"
+		state_set kernel_cap 0
+		state_set kcap_logged 0
+		state_set foreign 0
+		state_set forced 0
+		cur0=$(read_int "$COOL")
+		state_set last_written "${cur0:-0}"
+		log_msg "目标档位 ${prev:-?} -> $l，已清除旧的限流记录"
+	fi
+	if [ "$stopped" = 1 ] || [ "$ST" != "Charging" ]; then
+		return 0
+	fi
+	# 电池温度异常（>=45℃ 或 <=0℃）时交给原厂温控，不抢写
+	if [ "$TEMP10" -ge 450 ] || [ "$TEMP10" -le 0 ]; then
+		if [ "$(state_get temp_skip)" != 1 ]; then
+			state_set temp_skip 1
+			log_msg "电池温度 $(temp_txt)℃ 超出 0-45℃ 区间，暂停干预，交还原厂温控"
+		fi
+		force_off
+		return 0
+	fi
+	if [ "$(state_get temp_skip)" = 1 ]; then
+		state_set temp_skip 0
+		log_msg "电池温度恢复正常，继续执行功率限制"
+	fi
+
+	# COOL_DOWN 强制值（force_active / force_val）：
+	# - force 值等于本模块目标且 our_force=l：是我们的锁，继续往下走
+	# - force 值等于 our_force 但目标已变：我们自己的旧锁，释放后按新目标重新上锁
+	# - 其它情况：外部模块（如 cvchg）接管，不抢写
+	of=$(state_get our_force); is_num "$of" || of=0
+	if [ "$VOTEFORCE" = 1 ] && [ "$FORCEVAL" -gt 0 ]; then
+		if [ "$of" = "$FORCEVAL" ]; then
+			if [ "$of" = "$l" ]; then
+				[ "$(state_get forced)" != 0 ] && state_set forced 0
+			else
+				force_off
+				of=0
+			fi
+		else
+			if [ "$of" != 0 ]; then
+				state_set our_force 0
+				log_msg "外部模块改写了 COOL_DOWN 强制值 $FORCEVAL（目标 $l），本模块已释放锁并让出"
+			fi
+			if [ "$(state_get forced)" != "$FORCEVAL" ]; then
+				state_set forced "$FORCEVAL"
+				log_msg "检测到外部强制 COOL_DOWN=$FORCEVAL（目标 $l），暂不覆盖"
+			fi
+			return 0
+		fi
+	else
+		if [ "$of" != 0 ]; then
+			# 锁被外部清除（或重启后 /proc 复位），下面重新上锁
+			state_set our_force 0
+			of=0
+		fi
+		[ "$(state_get forced)" != 0 ] && state_set forced 0
+	fi
+
+	cur=$(read_int "$COOL")
+	case "$cur" in '' | *[!0-9]*)
+		state_set last_error "读取 cool_down 失败"
+		return 1
+		;;
+	esac
+	lw=$(state_get last_written)
+	case "$lw" in '' | *[!0-9]*) lw=0 ;; esac
+	kcap=$(state_get kernel_cap)
+	case "$kcap" in '' | *[!0-9]*) kcap=0 ;; esac
+
+	# 档位方向: 0=不限, 数值越大功率越高（SVOOC 15=0xF 满速, 非私有 3+→2A）
+	# 所以 cur<l 才是「系统更强限流」，cur>l 是「外部把档位放宽了」，要重新收紧。
+	now=$(date +%s 2>/dev/null); is_num "$now" || now=0
+	lastw=$(state_get relaxed_ts); is_num "$lastw" || lastw=0
+	if [ "$cur" = "$l" ]; then
+		[ "$lw" != "$l" ] && state_set last_written "$l"
+		state_set foreign 0
+		[ "$kcap" != 0 ] && state_set kernel_cap 0
+		# 尚未强制锁定则上锁，防止系统 SMART_CHG（normal_cool_down）把档位放宽
+		if [ "$of" != "$l" ] && [ "$VOTEFORCE" != 1 ]; then
+			if force_on "$l"; then
+				rb=$(read_int "$COOL")
+				if [ "$rb" = "$l" ]; then
+					log_msg "已锁定 COOL_DOWN=$l（force_active=1，系统/内核无法再放宽）"
+				else
+					state_set our_force 0
+					log_msg "COOL_DOWN 锁定失败（回读 ${rb:-?}，目标 $l），退回普通写入"
+				fi
+			fi
+		fi
+	elif [ "$cur" != 0 ] && [ "$cur" -lt "$l" ] && [ "$cur" != "$lw" ]; then
+		# 内核 / 系统投票了更小的档位 = 更严格的限流，尊重，不重复写
+		state_set kernel_cap "$cur"
+		[ "$(state_get foreign)" != "$cur" ] && state_set foreign "$cur"
+		if [ "$(state_get kcap_logged)" != "$cur" ]; then
+			state_set kcap_logged "$cur"
+			log_msg "内核/系统施加更严格限流 cool_down=$cur（目标 $l，档位越小功率越低），已尊重"
+		fi
+	else
+		# 0（未限流）/ 我们自己写过的旧档位 / 比目标大（外部放宽）→ 写入目标并锁定
+		write_sys "$COOL" "$l"
+		rb=$(read_int "$COOL")
+		if [ "$rb" = "$l" ]; then
+			state_set last_written "$l"
+			state_set relaxed_ts "$now"
+			state_set foreign 0
+			state_set kernel_cap 0
+			state_set last_error ""
+			if [ "$lw" != "$l" ]; then
+				log_msg "功率限制生效: cool_down $cur -> $l (目标 ${LIMIT_W}W)"
+			fi
+			if [ "$VOTEFORCE" != 1 ] && force_on "$l"; then
+				rb2=$(read_int "$COOL")
+				if [ "$rb2" = "$l" ]; then
+					log_msg "已锁定 COOL_DOWN=$l（force_active=1，系统/内核无法再放宽）"
+				else
+					state_set our_force 0
+				fi
+			fi
+		elif [ -n "$rb" ] && [ "$rb" -gt 0 ] && [ "$rb" -lt "$l" ] && [ "$rb" != "$lw" ]; then
+			# 写入被更严格的内核投票压低：记录为内核上限，不反复重写
+			state_set kernel_cap "$rb"
+			state_set foreign "$rb"
+			state_set last_error ""
+			if [ "$(state_get kcap_logged)" != "$rb" ]; then
+				state_set kcap_logged "$rb"
+				log_msg "内核/外部投票更严格: 目标 $l，实际 cool_down=$rb，已尊重"
+			fi
+		else
+			state_set last_error "cool_down 写入失败(目标 $l 回读 ${rb:-?})"
+			state_set kernel_cap 0
+			[ -n "$rb" ] && [ "$rb" -gt "$l" ] && state_set foreign "$rb"
+			if [ "$(state_get err_logged)" != "$l" ]; then
+				state_set err_logged "$l"
+				log_msg "写入失败: cool_down 目标 $l 回读 ${rb:-?}"
+			fi
+		fi
+	fi
+
+	# 4) 实验性: bcc_current
+	if [ "$APPLY_BCC" = 1 ] && [ "$BCC_MA" -gt 0 ]; then
+		local want cur_b orig
+		want=$((BCC_MA * 100))
+		cur_b=$(read_int "$BCC")
+		orig=$(orig_get bcc_raw)
+		[ -z "$orig" ] && orig_set bcc_raw "${cur_b:-0}"
+		if [ "$cur_b" != "$want" ]; then
+			write_sys "$BCC" "$BCC_MA"
+			state_set bcc_written 1
+		fi
+	elif [ "$(state_get bcc_written)" = 1 ]; then
+		restore_bcc
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------- 守护进程
+daemon_loop() {
+	ensure_dirs
+	load_cfg
+	if [ -f "$PIDF" ]; then
+		old=$(cat "$PIDF" 2>/dev/null | tr -dc '0-9')
+		if [ -n "$old" ] && [ "$old" != "$$" ] && kill -0 "$old" 2>/dev/null; then
+			exit 0
+		fi
+	fi
+	echo "$$" >"$PIDF"
+	log_msg "守护进程启动 (pid $$, 目标 ${LIMIT_W}W, 档位 $(target_level))"
+	last_desc=""
+	while :; do
+		load_cfg
+		live_read
+		ema_update
+		# 快充首次出现时记一条原始读数诊断（便于排查某些节点在 SVOOC 下为 0 的情况）
+		if [ "$VOOC" = 1 ] || [ "$FAST" != 0 ]; then
+			if [ "$(state_get svooc_diag)" != 1 ]; then
+				state_set svooc_diag 1
+				log_msg "快充读数诊断: current_now=${INOW_RAW}mA 采用=${ima}mA(源 ${BATT_SRC}) usb=${UVIN_RAW}uV×${UAIN_RAW}uA(源 ${IN_SRC}) battery_log ibat=${BLOG_IBAT} ibus=${BLOG_IBUS} vbus=${BLOG_VBUS} vooc=$VOOC fast=$FAST cool=$COOLV"
+			fi
+		elif [ "$(state_get svooc_diag)" = 1 ]; then
+			state_set svooc_diag 0
+		fi
+		enforce_pass
+		desc=$(build_desc)
+		if [ "$desc" != "$last_desc" ]; then
+			set_desc "$desc"
+			last_desc=$desc
+		fi
+		httpd_ensure
+		sleep "$POLL"
+	done
+}
+
+daemon_kill() {
+	local old
+	[ -f "$PIDF" ] || return 0
+	old=$(cat "$PIDF" 2>/dev/null | tr -dc '0-9')
+	if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then
+		kill "$old" 2>/dev/null
+		sleep 1
+	fi
+	rm -f "$PIDF" 2>/dev/null
+}
+
+daemon_start() {
+	ensure_dirs
+	daemon_kill
+	if command -v setsid >/dev/null 2>&1; then
+		setsid sh "$MODDIR/bin/chargelimit" daemon >/dev/null 2>&1 </dev/null &
+	else
+		(sh "$MODDIR/bin/chargelimit" daemon >/dev/null 2>&1 </dev/null &)
+	fi
+	sleep 1
+}
+
+# ---------------------------------------------------------------- 本机网页控制台 (busybox httpd + CGI)
+httpd_bin() {
+	local b
+	for b in /data/adb/magisk/busybox /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox /system/bin/busybox; do
+		if [ -x "$b" ] && "$b" --list 2>/dev/null | grep -qx httpd; then
+			printf '%s' "$b"
+			return 0
+		fi
+	done
+	return 1
+}
+
+httpd_alive() {
+	local pid
+	[ -f "$HTTPD_PID" ] || return 1
+	pid=$(cat "$HTTPD_PID" 2>/dev/null | tr -dc '0-9')
+	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+httpd_stop() {
+	local pid
+	if [ -f "$HTTPD_PID" ]; then
+		pid=$(cat "$HTTPD_PID" 2>/dev/null | tr -dc '0-9')
+		[ -n "$pid" ] && kill "$pid" 2>/dev/null
+		rm -f "$HTTPD_PID" 2>/dev/null
+	fi
+}
+
+# 启动网页控制台；已在运行则直接返回
+httpd_ensure() {
+	load_cfg
+	[ "$HTTP_PORT" -gt 0 ] || return 0
+	[ -d "$WWW" ] || return 0
+	# 端口改动后重启 httpd
+	if [ "$(state_get httpd_port)" != "$HTTP_PORT" ]; then
+		httpd_stop
+		state_set httpd_port "$HTTP_PORT"
+	fi
+	# KernelSU 的 customize.sh 在解压前运行，权限可能没设上；每轮都补一次
+	chmod 755 "$WWW/cgi-bin/api" 2>/dev/null
+	if httpd_alive; then
+		pid=$(cat "$HTTPD_PID" 2>/dev/null | tr -dc '0-9')
+		if command -v readlink >/dev/null 2>&1 && [ -n "$pid" ]; then
+			cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null)
+			if [ -z "$cwd" ] || [ "$cwd" = "$WWW" ]; then
+				return 0
+			fi
+			# 升级后旧 httpd 的工作目录已被删除，重启
+			log_msg "检测到 httpd 工作目录变更，正在重启网页控制台"
+			httpd_stop
+		else
+			return 0
+		fi
+	fi
+	local bb
+	bb=$(httpd_bin) || return 1
+	# 由子 shell 写入真实 pid 后 exec 成 httpd，避免 setsid 二次 fork 导致 pid 对不上
+	if command -v setsid >/dev/null 2>&1; then
+		setsid sh -c 'echo $$ >"$3"; exec "$1" httpd -f -p "$2" -h "$4"' sh "$bb" "127.0.0.1:$HTTP_PORT" "$HTTPD_PID" "$WWW" >/dev/null 2>&1 </dev/null &
+	else
+		sh -c 'echo $$ >"$3"; exec "$1" httpd -f -p "$2" -h "$4"' sh "$bb" "127.0.0.1:$HTTP_PORT" "$HTTPD_PID" "$WWW" >/dev/null 2>&1 </dev/null &
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------- 输出
+status_print() {
+	load_cfg
+	live_read
+	proto_read
+	local l stopped mode_txt pw kc fo eta_txt of
+	l=$(target_level)
+	stopped=$(state_get stopped)
+	kc=$(state_get kernel_cap); is_num "$kc" || kc=0
+	fo=$(state_get forced); is_num "$fo" || fo=0
+	eta_txt=$(eta_line)
+	echo "安如磐石 $VER（一加/OPPO 充电功率限制）"
+	echo "设备      : ${MODEL:-?}${DEVICE:+ ($DEVICE)} · ${PLAT:-?} · Android ${ANDROID:-?}${OSVER:+ / ColorOS $OSVER} · ${CELLS} 电芯${BATTTYPE:+ · $BATTTYPE}"
+	echo "----------------------------------------"
+	if [ "$ENABLED" != 1 ]; then
+		echo "模式      : 已关闭（原厂充电，不限功率）"
+	else
+		if [ -n "$LEVEL" ]; then
+			mode_txt="手动档位 $LEVEL（约 $(level_w "$LEVEL")W）"
+		else
+			mode_txt="目标 ${LIMIT_W}W → 档位 $l（约 $(est_w)W）"
+		fi
+		echo "模式      : 限制中 · $mode_txt"
+	fi
+	if [ "$stopped" = 1 ]; then
+		echo "充电上限  : 已触发（充到 ${SOC_LIMIT}% 停止，回落到 $((SOC_LIMIT - SOC_RESUME_GAP))% 恢复）"
+	else
+		echo "充电上限  : $([ "$SOC_LIMIT" -gt 0 ] && echo "开启（${SOC_LIMIT}%）" || echo "关闭")"
+	fi
+	echo "----------------------------------------"
+	if [ "$ST" = "Charging" ]; then
+		echo "电池      : $CAP%  $(temp_txt)℃  $ST"
+		if [ "$IN_MEASURED" = 1 ]; then
+			echo "实测功率  : ${PW_TXT}W（电池侧，${CELLS} 电芯） · 充电器输入 ${IN_TXT}W（${IN_V_TXT}V × ${IN_A_TXT}A）"
+		elif [ -n "$IN_EST_TXT" ]; then
+			echo "实测功率  : ${PW_TXT}W（电池侧，${CELLS} 电芯） · 充电器输入 ≈${IN_EST_TXT}W（${IN_V_TXT}V × ≤${IN_LIM_A_TXT}A 限流上限；当前协议未提供输入电流读数）"
+		else
+			echo "实测功率  : ${PW_TXT}W（电池侧，${CELLS} 电芯） · 充电器输入 ${IN_V_TXT}V（未提供输入电流读数）"
+		fi
+		[ -n "$eta_txt" ] && echo "预估时间  : $eta_txt（按平均电流 $(printf '%d.%d' $(($(eta_avg_ma) / 1000)) $(($(eta_avg_ma) % 1000 / 100)))A 估算，仅供参考）"
+	else
+		echo "电池      : $CAP%  $(temp_txt)℃  ${ST:-未知}"
+		echo "实测功率  : 0.0W（未在充电）"
+	fi
+	echo "充电协议  : ${PROTO}${PROTO_CLASS:+ [$PROTO_CLASS]}"
+	echo "USB 类型  : 当前 ${USTYPE_CUR:-?} · 端口支持 ${USTYPE_SUP:-?}${UCSI_SUP:+ · UCSI 支持 $UCSI_SUP}"
+	echo "充电器档位: ${GEAR:-未知}"
+	if [ "$PROTO_KEY" = svooc ] || [ "$PROTO_KEY" = vooc ]; then
+		echo "当前档位  : cool_down=${COOLV:-?}（目标 $l，0 = 满速 ${MAX_LEVEL} 档）"
+	elif [ -n "$COOL_ICL" ]; then
+		echo "当前档位  : cool_down=${COOLV:-?}（目标 $l）→ 非私有协议输入电流上限 ${COOL_ICL_TXT}（1 档 1.2A / 2 档 1.5A / 3 档及以上 2.0A）"
+	fi
+	if [ "$OSOH" -gt 0 ] || [ "$OFCC" -gt 0 ]; then
+		echo "电池健康  : SOH ${OSOH}% · 满充容量 ${OFCC}mAh / 设计 ${ODESIGN}mAh${CAPHEALTH:+（容量保持率 ${CAPHEALTH}%）}"
+		echo "充电循环  : ${OCC} 次（oplus 电量计） · 系统 cycle_count=${SCYC} · health=${SHEALTH:-未知}"
+	else
+		echo "电池健康  : 未读取到 oplus 电量计健康节点（系统 cycle_count=${SCYC} · health=${SHEALTH:-未知}）"
+	fi
+	echo "节点状态  : cool_down=${COOLV:-?}  mmi_charging_enable=${MMIV:-?}  bcc_current=${BCCV:-?}"
+	of=$(state_get our_force); is_num "$of" || of=0
+	if [ ! -d "$VOTEDIR" ]; then
+		echo "锁定状态  : 本平台无 COOL_DOWN 投票器（旧版充电框架），直接写入并每 ${POLL} 秒重写收紧"
+	elif [ "$VOTEFORCE" = 1 ] && [ "$FORCEVAL" -gt 0 ]; then
+		if [ "$of" = "$FORCEVAL" ] && [ "$of" = "$l" ]; then
+			echo "锁定状态  : 已强制锁定 cool_down=$FORCEVAL（force_active=1，系统/内核无法再放宽）"
+		else
+			echo "锁定状态  : 外部模块强制 force_val=$FORCEVAL（force_active=1，模块让出）"
+		fi
+	else
+		echo "锁定状态  : 未锁定（force_active=0）"
+	fi
+	if [ "$VOTEFORCE" = 1 ] && [ "$FORCEVAL" -gt 0 ] && ! { [ "$of" = "$FORCEVAL" ] && [ "$of" = "$l" ]; }; then
+		echo "外部强制  : COOL_DOWN/force_active=1 → force_val=$FORCEVAL（外部模块接管，本模块暂不覆盖）"
+	fi
+	[ "$kc" != 0 ] && echo "内核上限  : cool_down=$kc（内核/系统投票更严格，min 投票生效，模块尊重）"
+	[ "$fo" != 0 ] && [ "$VOTEFORCE" != 1 ] && echo "外部限流  : cool_down=$fo（外部模块施加，模块尊重）"
+	if [ "$CVCHG" = 1 ]; then
+		echo "共存模块  : cvchg（恒压充电控制）运行中 · SVOOC 下其旁路、本模块限功率生效；UFCS/PPS 下两者叠加取更严"
+	fi
+	[ -n "$ROOTMGR" ] && echo "运行环境  : ${ROOTMGR}${PROFILE:+ · 平台档案 $PROFILE}"
+	[ -n "$(state_get last_error)" ] && echo "最近错误  : $(state_get last_error)"
+	echo "----------------------------------------"
+	if [ "$HTTP_PORT" -gt 0 ]; then
+		if httpd_alive; then
+			echo "网页界面  : http://127.0.0.1:${HTTP_PORT}/   （chargelimit ui 可直接打开）"
+		else
+			echo "网页界面  : 未运行（chargelimit serve 启动，端口 ${HTTP_PORT}）"
+		fi
+	fi
+	echo "改功率    : chargelimit set <瓦>    例: chargelimit set 30"
+	echo "关/开     : chargelimit off | on"
+	echo "充电上限  : chargelimit soc 80 | soc off"
+}
+
+raw_print() {
+	live_read
+	echo "[platform]"
+	printf '  %-24s = %s\n' "board.platform" "$PLAT"
+	printf '  %-24s = %s\n' "product.model" "$MODEL"
+	printf '  %-24s = %s\n' "product.device" "$DEVICE"
+	printf '  %-24s = %s\n' "android" "$ANDROID"
+	printf '  %-24s = %s\n' "oplusrom" "$OSVER"
+	printf '  %-24s = %s\n' "display.id" "$OSID"
+	printf '  %-24s = %s\n' "profile" "$PROFILE"
+	printf '  %-24s = %s\n' "cells" "$CELLS"
+	printf '  %-24s = %s\n' "battery_type" "$BATTTYPE"
+	printf '  %-24s = %s\n' "root_manager" "$ROOTMGR"
+	printf '  %-24s = %s\n' "cvchg_running" "$CVCHG"
+	printf '  %-24s = %s\n' "cool_icl_ma" "${COOL_ICL:-}"
+	printf '  %-24s = %s\n' "max_w" "$MAX_W"
+	printf '  %-24s = %s\n' "max_level" "$MAX_LEVEL"
+	echo "[votable/COOL_DOWN]"
+	[ -f "$VOTEDIR/status" ] && sed 's/^/  /' "$VOTEDIR/status"
+	printf '  %-24s = %s\n' "force_active" "$VOTEFORCE"
+	printf '  %-24s = %s\n' "force_val" "$FORCEVAL"
+	_of=$(state_get our_force); is_num "$_of" || _of=0
+	printf '  %-24s = %s\n' "our_force" "$_of"
+	echo "[oplus_chg/battery]"
+	for f in cool_down bcc_current bcc_parms mmi_charging_enable battery_cc battery_fcc \
+		battery_soh design_capacity battery_rm fast_charge voocchg_ing charge_technology \
+		battery_charging_state aging_ffc_data; do
+		printf '  %-24s = %s\n' "$f" "$(cat "$OP/battery/$f" 2>/dev/null | tr -d '\r\n')"
+	done
+	echo "[power_supply/battery]"
+	for f in status capacity temp voltage_now current_now charge_type health cycle_count; do
+		printf '  %-24s = %s\n' "$f" "$(cat "$BATT/$f" 2>/dev/null | tr -d '\r\n')"
+	done
+	echo "[power_supply/usb]"
+	for f in online voltage_now current_now current_max input_current_limit; do
+		printf '  %-24s = %s\n' "$f" "$(cat "$USB/$f" 2>/dev/null | tr -d '\r\n')"
+	done
+	echo "[ucsi-source]"
+	for _d in "$PS"/ucsi-source-psy-*; do
+		[ -d "$_d" ] || continue
+		for f in online voltage_now current_now current_max voltage_max usb_type; do
+			printf '  %-24s = %s\n' "$f" "$(cat "$_d/$f" 2>/dev/null | tr -d '\r\n')"
+		done
+		break
+	done
+	echo "[battery_log]"
+	printf '  %-24s = %s\n' "ibat_ma" "$BLOG_IBAT"
+	printf '  %-24s = %s\n' "wired_ibus_ma" "$BLOG_IBUS"
+	printf '  %-24s = %s\n' "wired_vbus_mv" "$BLOG_VBUS"
+	printf '  %-24s = %s\n' "batt_src" "${BATT_SRC:-}"
+	printf '  %-24s = %s\n' "in_src" "${IN_SRC:-}"
+	printf '  %-24s = %s\n' "in_measured" "${IN_MEASURED:-}"
+	printf '  %-24s = %s\n' "in_limit_A" "$IN_LIM_A_TXT"
+	printf '  %-24s = %s\n' "in_est_power_W" "$IN_EST_TXT"
+	echo "[eta]"
+	_avg=$(eta_avg_ma); [ -n "$_avg" ] || _avg=0
+	_e80=$(calc_eta_min 80 "$_avg")
+	_e100=$(calc_eta_min 100 "$_avg")
+	_esoc=0
+	if is_num "$SOC_LIMIT" && [ "$SOC_LIMIT" -gt 0 ] && [ "$SOC_LIMIT" -lt 100 ]; then
+		_esoc=$(calc_eta_min "$SOC_LIMIT" "$_avg")
+	fi
+	printf '  %-24s = %s\n' "avg_ma" "$_avg"
+	printf '  %-24s = %s\n' "eta_80_min" "$_e80"
+	printf '  %-24s = %s\n' "eta_80_at" "$(eta_clock "$_e80")"
+	printf '  %-24s = %s\n' "eta_100_min" "$_e100"
+	printf '  %-24s = %s\n' "eta_100_at" "$(eta_clock "$_e100")"
+	printf '  %-24s = %s\n' "eta_soc_limit" "${SOC_LIMIT:-0}"
+	printf '  %-24s = %s\n' "eta_soc_min" "$_esoc"
+	printf '  %-24s = %s\n' "eta_soc_at" "$(eta_clock "$_esoc")"
+	echo "[state]"
+	[ -f "$STATE" ] && sed 's/^/  /' "$STATE"
+}
+
+# ---------------------------------------------------------------- 命令
+cmd_apply() {
+	# 配置变更后立即执行一次并刷新描述
+	ensure_dirs
+	load_cfg
+	live_read
+	enforce_pass
+	set_desc "$(build_desc)"
+}
+
+cmd_set() {
+	local w="$1" l
+	if ! is_num "$w" || [ "$w" -lt "$MIN_W" ] || [ "$w" -gt "$MAX_W" ]; then
+		echo "用法: chargelimit set <${MIN_W}-${MAX_W}>  （单位 W；本机平台上限 ${MAX_W}W）" >&2
+		return 2
+	fi
+	cfg_set LIMIT_W "$w"
+	cfg_set LEVEL ""
+	cfg_set ENABLED 1
+	cmd_apply
+	l=$(target_level)
+	echo "已设置目标功率 ${w}W → cool_down 档位 $l（估算约 $(level_w "$l")W）"
+}
+
+cmd_level() {
+	case "${1:-}" in
+	auto | '')
+		cfg_set LEVEL ""
+		cfg_set ENABLED 1
+		cmd_apply
+		echo "已改为自动档位: 目标 ${LIMIT_W}W → 档位 $(target_level)"
+		;;
+	*)
+		if ! is_num "$1" || [ "$1" -lt 1 ] || [ "$1" -gt "$MAX_LEVEL" ]; then
+			echo "用法: chargelimit level <1-$MAX_LEVEL|auto>" >&2
+			return 2
+		fi
+		cfg_set LEVEL "$1"
+		cfg_set ENABLED 1
+		cmd_apply
+		echo "已固定 cool_down 档位 $1（估算约 $(level_w "$1")W）"
+		;;
+	esac
+}
+
+cmd_cycle() {
+	local cur nxt p first
+	ensure_dirs
+	load_cfg
+	cur=$LIMIT_W
+	first=${PRESETS%% *}
+	if [ "$ENABLED" != 1 ]; then
+		nxt=$first
+	else
+		nxt=0
+		for p in $PRESETS; do
+			if [ "$cur" -lt "$p" ]; then
+				nxt=$p
+				break
+			fi
+		done
+	fi
+	if [ "$nxt" = 0 ]; then
+		cfg_set ENABLED 0
+		cmd_apply
+		echo "已切换: 关闭功率限制（原厂满速 ${MAX_W}W）"
+	else
+		cfg_set LIMIT_W "$nxt"
+		cfg_set LEVEL ""
+		cfg_set ENABLED 1
+		cmd_apply
+		echo "已切换: 目标 ${nxt}W → cool_down 档位 $(target_level)（估算约 $(est_w)W）"
+	fi
+}
+
+cmd_soc() {
+	case "${1:-}" in
+	off | 0)
+		cfg_set SOC_LIMIT 0
+		cmd_apply
+		echo "充电上限已关闭"
+		;;
+	*)
+		if ! is_num "$1" || [ "$1" -lt 50 ] || [ "$1" -gt 100 ]; then
+			echo "用法: chargelimit soc <50-100|off>" >&2
+			return 2
+		fi
+		cfg_set SOC_LIMIT "$1"
+		cfg_set ENABLED 1
+		# 之前因更低的上限停充、而新上限高于当前电量时立即恢复充电（否则回落到 上限-3% 才会恢复）
+		if [ "$(state_get stopped)" = 1 ]; then
+			live_read
+			if [ "$1" -gt "$CAP" ]; then
+				write_sys "$MMI" 1
+				state_set stopped 0
+				log_msg "充电上限调整为 $1%（当前 $CAP%），恢复充电"
+			fi
+		fi
+		cmd_apply
+		echo "充电上限已设为 $1%（回落到 $(( $1 - SOC_RESUME_GAP ))%，充到 $1% 停止）"
+		;;
+	esac
+}
+
+cmd_bcc() {
+	case "${1:-}" in
+	off | 0 | '')
+		cfg_set APPLY_BCC 0
+		cfg_set BCC_MA 0
+		cmd_apply
+		echo "bcc_current 附加限流已关闭"
+		;;
+	*)
+		if ! is_num "$1" || [ "$1" -lt 500 ] || [ "$1" -gt 12500 ]; then
+			echo "用法: chargelimit bcc <500-12500|off>  （mA，实验性）" >&2
+			return 2
+		fi
+		cfg_set APPLY_BCC 1
+		cfg_set BCC_MA "$1"
+		cmd_apply
+		echo "已开启 bcc_current 附加限流: ${1}mA（实验性，仅部分固件有效）"
+		;;
+	esac
+}
+
+cmd_restart() {
+	daemon_kill
+	daemon_start
+	cmd_apply
+	echo "守护进程已重启 (pid $(cat "$PIDF" 2>/dev/null))"
+}
+
+cmd_restore() {
+	cfg_set ENABLED 0
+	cfg_set SOC_LIMIT 0
+	cfg_set APPLY_BCC 0
+	cfg_set BCC_MA 0
+	cmd_apply
+	state_set last_error ""
+	echo "已关闭并还原: cool_down=$(read_int "$COOL")  mmi_charging_enable=$(read_int "$MMI")"
+}
+
+usage() {
+	cat <<EOF
+安如磐石 - 一加/OPPO 充电功率限制（ChargeLimit）
+
+用法: chargelimit <命令> [参数]
+  status              显示当前状态（默认）
+  set <${MIN_W}-${MAX_W}>         设置目标功率（W），自动换算 cool_down 档位（本机上限 ${MAX_W}W）
+  level <1-${MAX_LEVEL}|auto>   手动指定 / 自动计算 cool_down 档位
+  on | off            开启 / 关闭功率限制（关闭即恢复原厂满速）
+  soc <50-100|off>    充电上限：充到指定百分比停止（回落后自动恢复）
+  bcc <mA|off>        实验性：附加写 bcc_current 限流
+  cycle               按预设循环切换（${PRESETS} → 关闭）
+  presets             显示档位与估算功率 / 输入电流上限对照表
+  get <KEY>           读取配置项
+  json                输出 JSON 状态（网页控制台使用）
+  serve               启动本机网页控制台（http://127.0.0.1:8899/）
+  ui                  启动网页控制台并用浏览器打开
+  restart             重启守护进程
+  log [N]             查看最近 N 条日志（默认 20）
+  raw                 打印全部原始节点值（排障用）
+  restore             关闭限制并还原所有写过的节点
+  version | help      版本 / 帮助
+EOF
+}
+
+presets_print() {
+	live_read
+	if [ "$PROFILE" = sm8850 ] && [ "$CELLS" = 1 ]; then
+		echo "cool_down 档位 → 估算功率（${MAX_W}W 单电芯平台，按内核 SVOOC_1_0 表 × 10V 估算，实际以实测为准）"
+	else
+		echo "cool_down 档位 → 估算功率（150W 平台，约 10W/档，实际以实测为准）"
+	fi
+	echo "  档位   估算功率（私有超级闪充 SVOOC，档位回传充电器 MCU）"
+	i=1
+	while [ "$i" -le "$MAX_LEVEL" ]; do
+		if [ "$i" = "$MAX_LEVEL" ]; then
+			printf '  %2d     %3dW  （原厂满速）\n' "$i" "$(level_w "$i")"
+		else
+			printf '  %2d     %3dW\n' "$i" "$(level_w "$i")"
+		fi
+		i=$((i + 1))
+	done
+	if [ "$PROFILE" = sm8850 ]; then
+		echo "非私有协议（PD / QC / 普通 USB）：本机内核把档位映射为输入电流上限"
+		echo "  1 档 → 1.2A    2 档 → 1.5A    3 档及以上 → 2.0A"
+		echo "  （例：9V 时分别约 10.8W / 13.5W / 18W；20V 时约 24W / 30W / 40W，以实测为准）"
+	fi
+}
+
+# ---------------------------------------------------------------- 入口
+main() {
+	local cmd="${1:-status}"
+	detect_profile
+	[ $# -gt 0 ] && shift
+	case "$cmd" in
+	daemon) daemon_loop ;;
+	status) ensure_dirs; status_print ;;
+	cycle) cmd_cycle ;;
+	set) cmd_set "${1:-}" ;;
+	level) cmd_level "${1:-}" ;;
+	on)
+		cfg_set ENABLED 1
+		cmd_apply
+		echo "功率限制已开启: 目标 ${LIMIT_W}W → 档位 $(target_level)"
+		;;
+	off)
+		cfg_set ENABLED 0
+		cmd_apply
+		echo "功率限制已关闭: cool_down=$(read_int "$COOL")"
+		;;
+	soc) cmd_soc "${1:-}" ;;
+	bcc) cmd_bcc "${1:-}" ;;
+	restart) cmd_restart ;;
+	restore) cmd_restore ;;
+	stop) daemon_kill ;;
+	ensure-daemon)
+		old=$(cat "$PIDF" 2>/dev/null | tr -dc '0-9')
+		if [ -z "$old" ] || ! kill -0 "$old" 2>/dev/null; then daemon_start; fi
+		;;
+	presets) presets_print ;;
+	json) json_print ;;
+	serve)
+		ensure_dirs
+		load_cfg
+		if [ "$HTTP_PORT" -le 0 ]; then
+			echo "网页控制台已在配置中关闭（HTTP_PORT=0），可改回 8899 后重试" >&2
+			return 2
+		fi
+		httpd_ensure
+		sleep 1
+		if httpd_alive; then
+			echo "网页控制台已启动: http://127.0.0.1:${HTTP_PORT}/"
+		else
+			echo "网页控制台启动失败（未找到 busybox httpd 或端口被占用）" >&2
+			return 1
+		fi
+		;;
+	ui)
+		ensure_dirs
+		load_cfg
+		if [ "$HTTP_PORT" -le 0 ]; then
+			echo "网页控制台已在配置中关闭（HTTP_PORT=0）" >&2
+			return 2
+		fi
+		httpd_ensure
+		sleep 1
+		url="http://127.0.0.1:${HTTP_PORT}/"
+		am start -a android.intent.action.VIEW -d "$url" >/dev/null 2>&1 || true
+		echo "网页控制台: $url"
+		;;
+	get)
+		load_cfg
+		case "${1:-}" in
+		ENABLED) echo "$ENABLED" ;;
+		LIMIT_W) echo "$LIMIT_W" ;;
+		LEVEL) echo "${LEVEL:-auto}" ;;
+		SOC_LIMIT) echo "$SOC_LIMIT" ;;
+		BCC_MA) echo "$BCC_MA" ;;
+		*) echo "" ;;
+		esac
+		;;
+	log)
+		n="${1:-20}"
+		is_num "$n" || n=20
+		[ -f "$LOG" ] && tail -n "$n" "$LOG" || echo "暂无日志"
+		;;
+	raw) raw_print ;;
+	version) echo "安如磐石 $VER (ChargeLimit)" ;;
+	help | -h | --help) usage ;;
+	*)
+		echo "未知命令: $cmd" >&2
+		usage
+		return 2
+		;;
+	esac
+}
+
+main "$@"

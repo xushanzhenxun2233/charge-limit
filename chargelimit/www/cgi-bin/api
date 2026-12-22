@@ -1,0 +1,77 @@
+#!/system/bin/sh
+# ChargeLimit 网页控制台 CGI 接口
+#   GET cgi-bin/api                     返回 JSON 状态
+#   GET cgi-bin/api?action=on|off|cycle|restore
+#   GET cgi-bin/api?action=set&w=30     设置目标功率 (5-150W)
+#   GET cgi-bin/api?action=level&n=3|auto  手动档位 (1-15) / 自动
+#   GET cgi-bin/api?action=soc&n=80|off 充电上限
+# 执行动作后统一返回最新 JSON 状态
+
+PATH=/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:/system/bin:/system/xbin:$PATH
+export PATH
+
+# CGI 被调用时 $0 / cwd 因 root 管理器与 httpd 版本而异，逐个候选探测 CLI
+case "$0" in
+*/*) d=${0%/*} ;;
+*) d=. ;;
+esac
+CL=""
+for cand in \
+	"$(cd "$d/../.." 2>/dev/null && pwd)/bin/chargelimit" \
+	"$PWD/../../bin/chargelimit" \
+	/data/adb/modules/chargelimit/bin/chargelimit \
+	/data/adb/modules_update/chargelimit/bin/chargelimit; do
+	# 这里一律通过 sh "$CL" 调用，只需文件存在（KernelSU 安装器可能未保留 755）
+	if [ -f "$cand" ]; then CL=$cand; break; fi
+done
+[ -n "$CL" ] || CL=/data/adb/modules/chargelimit/bin/chargelimit
+
+act=status
+w=""
+n=""
+qs=${QUERY_STRING:-}
+oldifs=$IFS
+IFS='&'
+for kv in $qs; do
+	k=${kv%%=*}
+	v=${kv#*=}
+	case "$k" in
+	action) act=$v ;;
+	w) w=$v ;;
+	n) n=$v ;;
+	esac
+done
+IFS=$oldifs
+
+case "$act" in
+on) sh "$CL" on >/dev/null 2>&1 ;;
+off) sh "$CL" off >/dev/null 2>&1 ;;
+cycle) sh "$CL" cycle >/dev/null 2>&1 ;;
+restore) sh "$CL" restore >/dev/null 2>&1 ;;
+set)
+	case "$w" in
+	'' | *[!0-9]*) ;;
+	*) sh "$CL" set "$w" >/dev/null 2>&1 ;;
+	esac
+	;;
+level)
+	case "$n" in
+	auto) sh "$CL" level auto >/dev/null 2>&1 ;;
+	'' | *[!0-9]*) ;;
+	*) sh "$CL" level "$n" >/dev/null 2>&1 ;;
+	esac
+	;;
+soc)
+	case "$n" in
+	off | 0) sh "$CL" soc off >/dev/null 2>&1 ;;
+	'' | *[!0-9]*) ;;
+	*) sh "$CL" soc "$n" >/dev/null 2>&1 ;;
+	esac
+	;;
+esac
+
+echo "Content-Type: application/json; charset=utf-8"
+echo "Cache-Control: no-store, no-cache, must-revalidate"
+echo "Pragma: no-cache"
+echo ""
+exec sh "$CL" json

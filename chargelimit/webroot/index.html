@@ -1,0 +1,1025 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0f14">
+<title>安如磐石 · 充电功率限制</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --bg2: #0e141b;
+    --card: #131b24;
+    --card2: #18222d;
+    --line: rgba(255, 255, 255, .07);
+    --txt: #e8eef5;
+    --dim: #8b9aab;
+    --dim2: #5f6e7e;
+    --green: #34d399;
+    --cyan: #22d3ee;
+    --blue: #60a5fa;
+    --violet: #a78bfa;
+    --amber: #fbbf24;
+    --red: #f87171;
+    --radius: 18px;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    min-height: 100vh;
+    background:
+      radial-gradient(1100px 520px at 85% -10%, rgba(34, 211, 238, .10), transparent 60%),
+      radial-gradient(900px 480px at -10% 30%, rgba(52, 211, 153, .07), transparent 60%),
+      var(--bg);
+    color: var(--txt);
+    font-family: system-ui, -apple-system, "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+    font-size: 15px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap {
+    max-width: 760px;
+    margin: 0 auto;
+    padding: calc(20px + env(safe-area-inset-top)) 16px calc(28px + env(safe-area-inset-bottom));
+  }
+
+  /* 顶部 */
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .logo {
+    width: 42px; height: 42px; flex: none;
+    border-radius: 13px;
+    display: grid; place-items: center;
+    background: linear-gradient(145deg, #12303a, #0f2028);
+    border: 1px solid rgba(34, 211, 238, .35);
+    color: var(--cyan);
+    box-shadow: 0 0 22px rgba(34, 211, 238, .14) inset;
+  }
+  .logo svg { width: 22px; height: 22px; }
+  .brand h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: .3px; }
+  .brand p { margin: 0; font-size: 12px; color: var(--dim); }
+  .conn {
+    flex: none;
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 6px 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    color: var(--dim);
+    background: rgba(255, 255, 255, .04);
+    border: 1px solid var(--line);
+    transition: .25s;
+  }
+  .conn::before {
+    content: ""; width: 7px; height: 7px; border-radius: 50%;
+    background: var(--dim2);
+  }
+  .conn.ok { color: var(--green); border-color: rgba(52, 211, 153, .3); background: rgba(52, 211, 153, .08); }
+  .conn.ok::before { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .conn.err { color: var(--red); border-color: rgba(248, 113, 113, .3); background: rgba(248, 113, 113, .08); }
+  .conn.err::before { background: var(--red); }
+
+  /* 卡片 */
+  .card {
+    background: linear-gradient(180deg, rgba(255, 255, 255, .025), transparent 40%), var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 18px;
+    margin-bottom: 14px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .22);
+  }
+  .card h2 {
+    margin: 0 0 12px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--dim);
+    letter-spacing: .8px;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .card h2::before {
+    content: ""; width: 3px; height: 13px; border-radius: 2px;
+    background: linear-gradient(180deg, var(--cyan), var(--green));
+  }
+  .num { font-variant-numeric: tabular-nums; }
+
+  /* 主状态卡片 */
+  .hero { padding: 20px 18px 18px; position: relative; overflow: hidden; }
+  .hero::after {
+    content: ""; position: absolute; inset: auto -40% -60% auto; width: 70%; height: 140%;
+    background: radial-gradient(closest-side, rgba(52, 211, 153, .10), transparent);
+    pointer-events: none; opacity: 0; transition: opacity .4s;
+  }
+  .hero.charging::after { opacity: 1; }
+  .hero-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  .state {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-size: 13px; font-weight: 600;
+    background: rgba(255, 255, 255, .05);
+    border: 1px solid var(--line);
+    color: var(--dim);
+  }
+  .state i { width: 8px; height: 8px; border-radius: 50%; background: var(--dim2); display: inline-block; }
+  .state.charging { color: var(--green); background: rgba(52, 211, 153, .10); border-color: rgba(52, 211, 153, .32); }
+  .state.charging i { background: var(--green); box-shadow: 0 0 9px var(--green); animation: pulse 1.6s infinite; }
+  .state.limited { color: var(--cyan); background: rgba(34, 211, 238, .10); border-color: rgba(34, 211, 238, .32); }
+  .state.limited i { background: var(--cyan); box-shadow: 0 0 9px var(--cyan); }
+  .state.stopped { color: var(--amber); background: rgba(251, 191, 36, .10); border-color: rgba(251, 191, 36, .32); }
+  .state.stopped i { background: var(--amber); }
+  .state.off { color: var(--dim); }
+  @keyframes pulse { 50% { opacity: .45; } }
+
+  .power-row { display: flex; align-items: flex-end; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+  .power-main { display: flex; align-items: baseline; gap: 4px; }
+  .power-main b { font-size: 58px; line-height: 1; font-weight: 700; letter-spacing: -1.5px; }
+  .power-main small { font-size: 20px; font-weight: 600; color: var(--dim); margin-right: 6px; }
+  .power-main label { display: block; font-size: 12px; color: var(--dim); }
+  .power-side { text-align: right; font-size: 13px; color: var(--dim); padding-bottom: 4px; }
+  .power-side b { color: var(--txt); font-weight: 600; }
+  .power-side div + div { margin-top: 2px; font-size: 12px; color: var(--dim2); }
+
+  .battery { margin-top: 18px; }
+  .bar { height: 10px; border-radius: 99px; background: rgba(255, 255, 255, .06); overflow: hidden; }
+  .bar > i {
+    display: block; height: 100%; width: 0%; border-radius: 99px;
+    background: linear-gradient(90deg, #10b981, #34d399, #22d3ee);
+    transition: width .5s ease, background .3s;
+  }
+  .bar.warn > i { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+  .bar.gray > i { background: linear-gradient(90deg, #475569, #64748b); }
+  .batt-meta { display: flex; justify-content: space-between; gap: 8px; margin-top: 9px; font-size: 13px; color: var(--dim); }
+  .batt-meta b { color: var(--txt); font-weight: 600; }
+  .batt-meta .hot { color: var(--red); }
+
+  /* 预估充电时间 */
+  .eta-strip { display: flex; gap: 10px; margin-top: 14px; }
+  .eta-item {
+    flex: 1 1 0; min-width: 0;
+    background: rgba(255, 255, 255, .03);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 9px 11px;
+  }
+  .eta-item label { display: block; font-size: 11px; color: var(--dim2); margin-bottom: 2px; }
+  .eta-item b { display: block; font-size: 15px; font-weight: 700; line-height: 1.35; }
+  .eta-item small { display: block; font-size: 11px; color: var(--dim); margin-top: 1px; min-height: 16px; }
+  .eta-item.done b { color: var(--green); }
+
+  /* 开关 */
+  .switch { position: relative; display: inline-block; width: 54px; height: 31px; flex: none; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch span {
+    position: absolute; inset: 0; cursor: pointer;
+    background: rgba(255, 255, 255, .1);
+    border: 1px solid var(--line);
+    border-radius: 999px; transition: .25s;
+  }
+  .switch span::before {
+    content: ""; position: absolute; width: 23px; height: 23px; left: 3px; top: 3px;
+    border-radius: 50%; background: #cbd5e1; transition: .25s;
+  }
+  .switch input:checked + span { background: linear-gradient(90deg, #0d9488, #22d3ee); border-color: transparent; }
+  .switch input:checked + span::before { transform: translateX(23px); background: #fff; }
+
+  /* 两列网格 */
+  /* 电池健康 */
+  .health-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .health-grid .stat b { font-size: 20px; }
+  @media (max-width: 360px) { .health-grid { gap: 7px; } .health-grid .stat { padding: 9px 9px; } .health-grid .stat b { font-size: 18px; } }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .grid2 .card { margin-bottom: 14px; }
+  @media (max-width: 620px) { .grid2 { grid-template-columns: 1fr; gap: 0; } }
+
+  .proto-main { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .proto-main b { font-size: 20px; font-weight: 700; letter-spacing: .2px; }
+  .badge {
+    display: inline-flex; align-items: center;
+    padding: 3px 9px; border-radius: 7px;
+    font-size: 11px; font-weight: 600; letter-spacing: .3px;
+    background: rgba(255, 255, 255, .06); color: var(--dim); border: 1px solid var(--line);
+  }
+  .badge.priv { color: #f0abfc; background: rgba(232, 121, 249, .10); border-color: rgba(232, 121, 249, .30); }
+  .badge.pub { color: var(--blue); background: rgba(96, 165, 250, .10); border-color: rgba(96, 165, 250, .30); }
+  .badge.std { color: var(--dim); }
+  .badge.ok { color: var(--green); background: rgba(52, 211, 153, .10); border-color: rgba(52, 211, 153, .30); }
+
+  dl { display: grid; grid-template-columns: 76px 1fr; gap: 7px 10px; margin: 0; font-size: 13px; }
+  dt { color: var(--dim2); }
+  dd { margin: 0; color: var(--txt); word-break: break-word; overflow-wrap: anywhere; }
+
+  .gear { margin: 0 0 12px; font-size: 16px; font-weight: 600; line-height: 1.45; color: var(--txt); }
+  .gear-sub { font-size: 12px; color: var(--dim); margin: -6px 0 12px; }
+  .gear-live { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .stat {
+    background: rgba(255, 255, 255, .03);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 10px 12px;
+  }
+  .stat label { display: block; font-size: 11px; color: var(--dim2); margin-bottom: 2px; }
+  .stat b { font-size: 22px; font-weight: 700; }
+  .stat small { font-size: 12px; color: var(--dim); font-weight: 400; margin-left: 3px; }
+
+  .hint { margin: 10px 0 0; font-size: 12px; color: var(--dim2); line-height: 1.55; }
+  .hint.warn { color: var(--amber); }
+
+  /* 按钮组 */
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip {
+    appearance: none; -webkit-appearance: none;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, .04);
+    color: var(--txt);
+    font: inherit; font-size: 14px; font-weight: 600;
+    padding: 9px 14px;
+    border-radius: 12px;
+    cursor: pointer;
+    transition: .18s;
+    font-variant-numeric: tabular-nums;
+  }
+  .chip:hover { background: rgba(255, 255, 255, .08); }
+  .chip:active { transform: scale(.96); }
+  .chip.active {
+    color: #062a2e;
+    background: linear-gradient(135deg, #34d399, #22d3ee);
+    border-color: transparent;
+    box-shadow: 0 4px 16px rgba(34, 211, 238, .25);
+  }
+  .chip.ghost.active {
+    color: var(--cyan);
+    background: rgba(34, 211, 238, .12);
+    border-color: rgba(34, 211, 238, .45);
+    box-shadow: none;
+  }
+
+  .range-row { display: flex; align-items: center; gap: 12px; margin-top: 14px; flex-wrap: wrap; }
+  input[type="range"] {
+    flex: 1 1 180px; min-width: 140px;
+    -webkit-appearance: none; appearance: none;
+    height: 6px; border-radius: 99px;
+    background: linear-gradient(90deg, var(--cyan) 0%, var(--cyan) var(--p, 17%), rgba(255, 255, 255, .1) var(--p, 17%));
+    outline: none;
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none;
+    width: 22px; height: 22px; border-radius: 50%;
+    background: #fff; border: 3px solid var(--cyan);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, .4);
+    cursor: pointer;
+  }
+  .range-val { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--dim); }
+  .range-val input[type="number"] {
+    width: 64px; padding: 7px 8px;
+    background: rgba(255, 255, 255, .05);
+    border: 1px solid var(--line); border-radius: 10px;
+    color: var(--txt); font: inherit; font-weight: 600; text-align: center;
+    outline: none;
+  }
+  .range-val input[type="number"]:focus { border-color: rgba(34, 211, 238, .55); }
+  .btn {
+    appearance: none; border: 1px solid rgba(34, 211, 238, .4);
+    background: rgba(34, 211, 238, .12); color: var(--cyan);
+    font: inherit; font-weight: 600; font-size: 13px;
+    padding: 8px 14px; border-radius: 10px; cursor: pointer; transition: .18s;
+  }
+  .btn:hover { background: rgba(34, 211, 238, .2); }
+  .btn:active { transform: scale(.96); }
+
+  .field { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; margin-top: 14px; flex-wrap: wrap; }
+  .field label { font-size: 13px; color: var(--dim); }
+  select {
+    appearance: none; -webkit-appearance: none;
+    background: rgba(255, 255, 255, .05);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    color: var(--txt); font: inherit; font-size: 13px; font-weight: 600;
+    padding: 8px 30px 8px 12px;
+    outline: none;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238b9aab' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 10px center;
+    max-width: 100%;
+  }
+
+  .actions { display: flex; gap: 10px; margin-top: 4px; }
+  .actions button {
+    flex: 1;
+    appearance: none; font: inherit; font-weight: 600; font-size: 14px;
+    padding: 13px 12px; border-radius: 14px; cursor: pointer; transition: .18s;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, .04);
+    color: var(--txt);
+  }
+  .actions button:active { transform: scale(.98); }
+  .actions button.primary { border-color: rgba(34, 211, 238, .4); background: rgba(34, 211, 238, .10); color: var(--cyan); }
+  .actions button.danger { border-color: rgba(248, 113, 113, .35); background: rgba(248, 113, 113, .08); color: var(--red); }
+  .foot { text-align: center; font-size: 11px; color: var(--dim2); margin: 16px 0 0; line-height: 1.6; }
+  .offline {
+    display: none;
+    margin-bottom: 14px; padding: 12px 14px;
+    border-radius: 14px;
+    background: rgba(248, 113, 113, .08);
+    border: 1px solid rgba(248, 113, 113, .3);
+    color: var(--red); font-size: 13px;
+  }
+  body.disconnected .offline { display: block; }
+  .stale { opacity: .45; transition: opacity .3s; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+      </div>
+      <div>
+        <h1>安如磐石</h1>
+        <p id="ver">充电功率限制 · 本机控制台</p>
+      </div>
+    </div>
+    <div class="conn" id="conn">连接中…</div>
+  </header>
+
+  <div class="offline" id="offline">
+    无法通过 WebUI 桥读取状态。请确认是在 <b>WebUI X</b> 中打开本模块，并已授予 Root 权限；页面会自动重试。
+  </div>
+
+  <!-- 主状态 -->
+  <section class="card hero" id="hero">
+    <div class="hero-top">
+      <div class="state" id="state"><i></i><span id="stateTxt">等待数据…</span></div>
+      <label class="switch" title="功率限制总开关">
+        <input type="checkbox" id="enabled">
+        <span></span>
+      </label>
+    </div>
+    <div class="power-row">
+      <div>
+        <div class="power-main"><b class="num" id="power">0.0</b><small>W</small></div>
+        <label>电池侧实测功率（<span id="cells">2</span> 电芯）</label>
+      </div>
+      <div class="power-side">
+        <div>充电器输入 <b class="num" id="inPower">0.0</b> W</div>
+        <div class="num" id="inVI">0.00V × 0.00A</div>
+      </div>
+    </div>
+    <div class="battery">
+      <div class="bar" id="bar"><i id="capFill"></i></div>
+      <div class="batt-meta">
+        <span>电量 <b class="num" id="cap">--%</b></span>
+        <span>温度 <b class="num" id="temp">--℃</b></span>
+        <span class="num" id="vi">--V / --A</span>
+      </div>
+    </div>
+    <div class="eta-strip" id="etaStrip">
+      <div class="eta-item" id="eta80Box">
+        <label>充到 80%</label>
+        <b class="num" id="eta80">—</b>
+        <small id="eta80At"></small>
+      </div>
+      <div class="eta-item" id="etaSocBox" style="display:none">
+        <label id="etaSocLabel">充到上限</label>
+        <b class="num" id="etaSoc">—</b>
+        <small id="etaSocAt"></small>
+      </div>
+      <div class="eta-item" id="eta100Box">
+        <label>充满 100%</label>
+        <b class="num" id="eta100">—</b>
+        <small id="eta100At"></small>
+      </div>
+    </div>
+    <p class="hint" id="etaHint"></p>
+  </section>
+
+  <!-- 电池健康 / 循环 -->
+  <section class="card">
+    <h2>电池健康 / 充电循环</h2>
+    <div class="health-grid">
+      <div class="stat">
+        <label>健康度 SOH</label>
+        <b class="num" id="soh">—</b><small>%</small>
+      </div>
+      <div class="stat">
+        <label>充电循环</label>
+        <b class="num" id="cyc">—</b><small>次</small>
+      </div>
+      <div class="stat">
+        <label>满充容量</label>
+        <b class="num" id="fcc">—</b><small>mAh</small>
+      </div>
+    </div>
+    <div class="battery" style="margin-top:12px">
+      <div class="bar" id="healthBar"><i id="healthFill"></i></div>
+      <div class="batt-meta">
+        <span>容量保持率 <b class="num" id="capHealth">—</b></span>
+        <span>设计容量 <b class="num" id="designCap">—</b></span>
+        <span>系统读数 <b class="num" id="sysCycle">—</b></span>
+      </div>
+    </div>
+    <p class="hint" id="healthHint"></p>
+  </section>
+
+  <!-- 协议与档位 -->
+  <div class="grid2">
+    <section class="card">
+      <h2>充电协议 / 工作模式</h2>
+      <div class="proto-main">
+        <b id="protoName">—</b>
+        <span class="badge" id="protoClass" style="display:none"></span>
+      </div>
+      <dl>
+        <dt>USB 类型</dt><dd id="usbCur">—</dd>
+        <dt>端口支持</dt><dd id="usbSup">—</dd>
+        <dt>UCSI</dt><dd id="ucsi">—</dd>
+        <dt>私有快充</dt><dd id="privFlag">—</dd>
+      </dl>
+    </section>
+
+    <section class="card">
+      <h2>充电器档位 / 能力</h2>
+      <p class="gear" id="gear">—</p>
+      <p class="gear-sub" id="gearSub"></p>
+      <div class="gear-live">
+        <div class="stat">
+          <label>当前 cool_down 档位</label>
+          <b class="num" id="coolNow">—</b>
+        </div>
+        <div class="stat">
+          <label>目标档位</label>
+          <b class="num" id="coolTarget">—</b><small id="coolTargetW"></small>
+        </div>
+      </div>
+      <p class="hint" id="gearHint"></p>
+    </section>
+  </div>
+
+  <!-- 功率限制 -->
+  <section class="card">
+    <h2>功率限制</h2>
+    <div class="chips" id="presets">
+      <button class="chip" data-w="10">10 W</button>
+      <button class="chip" data-w="20">20 W</button>
+      <button class="chip" data-w="30">30 W</button>
+      <button class="chip" data-w="50">50 W</button>
+      <button class="chip" data-w="80">80 W</button>
+    </div>
+    <div class="range-row">
+      <input type="range" id="range" min="5" max="150" step="1" value="30" aria-label="目标功率">
+      <div class="range-val">
+        <input type="number" id="num" min="5" max="150" step="1" value="30" inputmode="numeric" aria-label="目标功率数值">
+        <span>W</span>
+        <button class="btn" id="applyW">应用</button>
+      </div>
+    </div>
+    <div class="field">
+      <label for="levelSel">手动档位（覆盖功率换算）</label>
+      <select id="levelSel">
+        <option value="auto">自动（按功率换算）</option>
+      </select>
+    </div>
+    <p class="hint" id="limitHint">—</p>
+  </section>
+
+  <!-- 充电上限 -->
+  <section class="card">
+    <h2>充电上限（充到指定电量自动停充）</h2>
+    <div class="chips" id="socRow">
+      <button class="chip ghost" data-soc="off">关闭</button>
+      <button class="chip ghost" data-soc="60">60%</button>
+      <button class="chip ghost" data-soc="70">70%</button>
+      <button class="chip ghost" data-soc="80">80%</button>
+      <button class="chip ghost" data-soc="85">85%</button>
+      <button class="chip ghost" data-soc="90">90%</button>
+      <button class="chip ghost" data-soc="95">95%</button>
+      <button class="chip ghost" data-soc="100">100%</button>
+    </div>
+    <p class="hint" id="socHint">—</p>
+  </section>
+
+  <div class="actions">
+    <button class="primary" id="cycleBtn">循环切换预设</button>
+    <button class="danger" id="restoreBtn">关闭并还原原厂</button>
+  </div>
+  <p class="hint" id="actMsg" style="min-height:18px;text-align:center;margin-top:8px"></p>
+  <p class="foot">
+    安如磐石 · 数据每 2 秒自动刷新 · WebUI X 控制台<br>
+    <span id="envInfo"></span><br>
+    档位换算按当前平台内核档位表估算（本机上限见页面），实际功率以实测为准
+  </p>
+</div>
+
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  var busy = false;
+  var polling = false;
+  var lastState = null;
+  var levelSel = $('levelSel');
+  var levelTableKey = '';
+  function syncLevelOptions(s) {
+    var table = String(s.level_table || '');
+    var maxL = Number(s.max_level) || 15;
+    var key = maxL + '|' + table;
+    if (key === levelTableKey) return;
+    levelTableKey = key;
+    var vals = table ? table.split(',') : [];
+    while (levelSel.options.length > 1) levelSel.remove(1);
+    for (var i = 1; i <= maxL; i++) {
+      var o = document.createElement('option');
+      o.value = String(i);
+      o.textContent = '档位 ' + i + '（约 ' + (vals[i - 1] || (i * 10)) + 'W）';
+      levelSel.appendChild(o);
+    }
+  }
+
+  function fmtDur(m) {
+    if (m < 0) return '已到达';
+    if (!m) return '—';
+    if (m < 60) return '约 ' + m + ' 分钟';
+    var h = Math.floor(m / 60), mm = m % 60;
+    return mm ? '约 ' + h + ' 小时 ' + mm + ' 分钟' : '约 ' + h + ' 小时';
+  }
+  function setEta(boxId, valId, atId, labelId, label, min, at, s) {
+    var box = $(boxId), val = $(valId), atEl = $(atId);
+    box.style.display = '';
+    if (labelId) $(labelId).textContent = label;
+    min = Number(min) || 0;
+    val.textContent = fmtDur(min);
+    box.className = 'eta-item' + (min < 0 ? ' done' : '');
+    if (min < 0) atEl.textContent = '当前电量已达标';
+    else if (min > 0 && at) atEl.textContent = '预计 ' + at;
+    else if (s.soc_stopped) atEl.textContent = '已达上限停充';
+    else if (!s.charging) atEl.textContent = '未在充电';
+    else atEl.textContent = '';
+  }
+  function renderEta(s) {
+    var limitOn = s.soc_limit > 0 && s.soc_limit < 100;
+    var show80 = !limitOn || s.soc_limit >= 80;
+    var show100 = !limitOn;
+    if (show80) setEta('eta80Box', 'eta80', 'eta80At', null, '', s.eta_80_min, s.eta_80_at, s);
+    else $('eta80Box').style.display = 'none';
+    if (limitOn) setEta('etaSocBox', 'etaSoc', 'etaSocAt', 'etaSocLabel', '充到上限 ' + s.soc_limit + '%', s.eta_soc_min, s.eta_soc_at, s);
+    else $('etaSocBox').style.display = 'none';
+    if (show100) setEta('eta100Box', 'eta100', 'eta100At', null, '', s.eta_100_min, s.eta_100_at, s);
+    else $('eta100Box').style.display = 'none';
+    var hint = $('etaHint');
+    if (!s.charging) {
+      hint.className = 'hint';
+      hint.textContent = '未在充电，暂无预估时间。开始充电后按最近约 45 秒的平均充电电流与剩余容量估算。';
+    } else if (Number(s.avg_ma) > 0) {
+      hint.className = 'hint';
+      hint.textContent = '按平均充电电流 ' + s.avg_ma + 'A、满充容量 ' + (s.fcc > 0 ? s.fcc : s.design_cap) + 'mAh 与当前显示电量线性估算，仅供参考；快充后段电流会下降，实际充满通常略慢。';
+    } else {
+      hint.className = 'hint';
+      hint.textContent = '等待电流读数，正在估算…';
+    }
+  }
+
+  function setText(el, v) { el.textContent = (v === undefined || v === null || v === '') ? '—' : String(v); }
+
+  function render(s) {
+    lastState = s;
+    document.body.classList.remove('disconnected');
+    $('conn').className = 'conn ok';
+    $('conn').textContent = '已连接';
+    $('ver').textContent = '安如磐石 ' + s.ver + ' · ' +
+      [s.model, s.cells + ' 电芯', s.android ? 'Android ' + s.android : ''].filter(Boolean).join(' · ');
+
+    // 状态胶囊
+    var st = $('state'), stTxt = $('stateTxt'), hero = $('hero');
+    var cls = 'state', txt = '';
+    if (!s.enabled) { txt = '已关闭 · 原厂充电'; cls += ' off'; }
+    else if (s.soc_stopped) { txt = '已达上限 ' + s.soc_limit + '% · 停止充电中'; cls += ' stopped'; }
+    else if (s.charging) { txt = '限制中 · 充电中'; cls += ' limited'; }
+    else { txt = '待机 · 未在充电'; cls += ' off'; }
+    st.className = cls;
+    stTxt.textContent = txt;
+    hero.className = 'card hero' + (s.charging ? ' charging' : '');
+
+    // 开关
+    var sw = $('enabled');
+    if (document.activeElement !== sw) sw.checked = !!s.enabled;
+
+    // 功率
+    setText($('power'), s.charging ? s.power : '0.0');
+    var inP = $('inPower'), inVI = $('inVI');
+    if (!s.charging) {
+      inP.textContent = '0.0';
+      inVI.textContent = '0.00V × 0.00A';
+    } else if (s.in_measured) {
+      inP.textContent = s.in_power;
+      inVI.textContent = s.in_volts + 'V × ' + s.in_amps + 'A';
+    } else if (s.in_est_power) {
+      inP.textContent = '≈' + s.in_est_power;
+      inVI.textContent = s.in_volts + 'V × ≤' + (s.in_limit || '?') + 'A（按限流上限估算）';
+    } else {
+      inP.textContent = '—';
+      inVI.textContent = (s.in_volts && s.in_volts !== '0.0' ? s.in_volts + 'V · ' : '') + '未测输入电流';
+    }
+    $('cells').textContent = s.cells;
+
+    // 电池
+    $('cap').textContent = s.cap + '%';
+    $('capFill').style.width = Math.max(0, Math.min(100, s.cap)) + '%';
+    var bar = $('bar');
+    bar.className = 'bar' + (!s.enabled ? ' gray' : (s.soc_stopped ? ' warn' : ''));
+    var tEl = $('temp');
+    tEl.textContent = s.temp + '℃';
+    tEl.className = 'num' + (parseFloat(s.temp) >= 43 ? ' hot' : '');
+    $('vi').textContent = '电池 ' + s.volts + 'V / ' + s.amps + 'A';
+    renderEta(s);
+
+    // 电池健康 / 循环
+    setText($('soh'), s.soh > 0 ? s.soh : '—');
+    setText($('cyc'), s.cycle_count > 0 ? s.cycle_count : '—');
+    setText($('fcc'), s.fcc > 0 ? s.fcc : '—');
+    setText($('designCap'), s.design_cap > 0 ? s.design_cap + ' mAh' : '—');
+    setText($('sysCycle'), (s.sys_cycle || 0) + ' 次' + (s.sys_health ? ' · ' + s.sys_health : ''));
+    setText($('capHealth'), s.cap_health ? s.cap_health + '%' : '—');
+    var ch = parseFloat(s.cap_health);
+    var hf = $('healthFill');
+    if (isFinite(ch) && ch > 0) {
+      hf.style.width = Math.max(0, Math.min(100, ch)) + '%';
+      $('healthBar').className = 'bar' + (ch < 80 ? ' warn' : '');
+    } else {
+      hf.style.width = '0%';
+      $('healthBar').className = 'bar gray';
+    }
+    var hh = $('healthHint');
+    if (s.soh > 0 || s.fcc > 0) {
+      hh.className = 'hint';
+      hh.textContent = 'SOH 来自 oplus 电量计 battery_soh；循环次数来自 battery_cc；容量保持率 = 满充容量 battery_fcc ÷ 设计容量 design_capacity。' +
+        (s.cycle_count > 0 && s.sys_cycle > 0 && s.cycle_count !== s.sys_cycle ? ' 系统 cycle_count 与电量计计数口径不同，以电量计为准。' : '');
+    } else {
+      hh.className = 'hint';
+      hh.textContent = '未读取到 oplus 电量计健康节点，仅显示系统 cycle_count / health。';
+    }
+
+    // 协议
+    setText($('protoName'), s.proto);
+    var pc = $('protoClass');
+    if (s.proto_class) {
+      pc.style.display = '';
+      pc.textContent = s.proto_class;
+      pc.className = 'badge' + (s.proto_key === 'svooc' || s.proto_key === 'vooc' ? ' priv'
+        : (s.proto_key === 'pd' || s.proto_key === 'pps' || s.proto_key === 'qc' || s.proto_key === 'ufcs' || s.proto_key === 'pe' ? ' pub' : ' std'));
+    } else {
+      pc.style.display = 'none';
+    }
+    setText($('usbCur'), s.usb_cur);
+    setText($('usbSup'), s.usb_sup ? s.usb_sup.replace(/\//g, ' / ') : '');
+    if (s.ucsi_cur || s.ucsi_sup) {
+      var u = [];
+      if (s.ucsi_cur) u.push('当前 ' + s.ucsi_cur);
+      if (s.ucsi_sup) u.push('支持 ' + s.ucsi_sup.replace(/\//g, ' / '));
+      $('ucsi').textContent = u.join(' · ');
+    } else {
+      $('ucsi').textContent = '未检测到 UCSI 端口';
+    }
+    var pv = $('privFlag');
+    if (s.proto_key === 'svooc') { pv.textContent = 'SuperVOOC 超级闪充中'; pv.style.color = 'var(--green)'; }
+    else if (s.proto_key === 'vooc') { pv.textContent = 'VOOC 闪充中'; pv.style.color = 'var(--green)'; }
+    else if (s.vooc || s.pps) { pv.textContent = '检测到私有/可编程快充标志'; pv.style.color = 'var(--amber)'; }
+    else { pv.textContent = '未检测到私有快充'; pv.style.color = ''; }
+
+    // 档位 / 能力
+    setText($('gear'), s.gear);
+    var sub = [];
+    if (s.fct) sub.push('fast_chg_type=' + s.fct);
+    if (s.pps) sub.push('ppschg_ing=1');
+    if (s.fast) sub.push('fast_charge=1');
+    if (s.vooc) sub.push('voocchg_ing=1');
+    $('gearSub').textContent = sub.length ? '内核标志: ' + sub.join(' · ') : '';
+
+    var cool = Number(s.cool);
+    var priv = (s.proto_key === 'svooc' || s.proto_key === 'vooc');
+    if (s.cool === 0) {
+      $('coolNow').innerHTML = '0<small>满速 / 未限制</small>';
+    } else if (!priv && s.cool_icl > 0) {
+      $('coolNow').innerHTML = String(s.cool) + '<small>档 · 输入电流上限 ' + (s.cool_icl_txt || '') + (s.locked ? ' · 已锁定' : '') + '</small>';
+    } else {
+      $('coolNow').innerHTML = String(s.cool) + '<small>档（约 ' + (s.est_cur_w || '?') + 'W' + (s.locked ? ' · 已锁定' : '') + '）</small>';
+    }
+    $('coolTarget').innerHTML = String(s.level) + '<small>档</small>';
+    $('coolTargetW').textContent = '≈' + s.est_w + 'W';
+
+    var gh = $('gearHint');
+    var lockTxt = s.locked ? ' 已强制锁定：模块通过 COOL_DOWN force_active=1 锁住档位 ' + s.level + '，系统 / 内核无法再放宽。'
+      : (s.lock_cap === 0 ? ' 本机为旧版充电框架（无 COOL_DOWN 投票器），模块每轮轮询会立即把被放宽的档位重写回目标。' : '');
+    if (s.voteforce === 1 && s.forceval > 0 && !s.locked) {
+      gh.className = 'hint warn';
+      gh.textContent = '检测到外部模块强制 COOL_DOWN=' + s.forceval + '（force_active=1，如 cvchg 接管），模块目标 ' + s.level + ' 档暂不覆盖。';
+    } else if (Number(s.kernel_cap) > 0 && Number(s.kernel_cap) < Number(s.level)) {
+      gh.className = 'hint warn';
+      gh.textContent = '内核 / 系统施加了更严格的限流 cool_down=' + s.kernel_cap + '（比目标 ' + s.level + ' 档更小，COOL_DOWN 取 min 生效），模块已尊重该值。';
+    } else if (Number(s.foreign) > 0 && !s.locked) {
+      gh.className = 'hint warn';
+      gh.textContent = '检测到外部施加的限流 cool_down=' + s.foreign + '（不是本模块目标 ' + s.level + ' 档），模块暂时尊重；若是其他模块接管，请检查。';
+    } else if (priv) {
+      gh.className = 'hint';
+      gh.textContent = '私有闪充模式下，cool_down 档位回传充电器 MCU 决定实际输出功率；' + (s.gear || '') + '。' +
+        (s.cvchg === 1 ? ' 检测到 cvchg 运行中：SVOOC 时其自动旁路，不冲突。' : '') + lockTxt;
+    } else if (s.cool_icl > 0) {
+      gh.className = 'hint';
+      gh.textContent = '当前非私有闪充：本机内核（' + (s.board || 'oplog') + '）把 cool_down 映射为输入电流上限：1 档 1.2A / 2 档 1.5A / 3 档及以上 2.0A。当前档位 ' +
+        s.level + ' → ' + (s.cool_icl_txt || '') + '，实际功率取决于协商电压。' +
+        (s.charging && !s.in_measured ? ' 当前协议（UFCS / PPS 等）内核未提供输入电流读数，上方输入功率按限流上限估算，电池侧功率为实测。' : '') +
+        (s.cvchg === 1 ? ' cvchg 运行中：UFCS / PPS 下两者叠加取更严。' : '') + lockTxt;
+    } else {
+      gh.className = 'hint';
+      gh.textContent = '当前不是私有超级闪充：cool_down 主要通过超级闪充协议协商生效，在 PD / QC / 电脑 USB 等模式下可能对输入电流有限制，但效果取决于充电器，请以实测功率为准；也可用下方「充电上限」停充。' + lockTxt;
+    }
+
+    // 功率限制
+    var manual = !!s.level_manual;
+    var minW = Number(s.min_w) || 5, maxW = Number(s.max_w) || 150;
+    var pstr = s.presets || '10,20,30,50,80';
+    var pbox = $('presets');
+    if (pbox.getAttribute('data-p') !== pstr) {
+      pbox.setAttribute('data-p', pstr);
+      var phtml = '';
+      var plist = pstr.split(',');
+      for (var pi = 0; pi < plist.length; pi++) {
+        phtml += '<button class="chip" data-w="' + plist[pi] + '">' + plist[pi] + ' W</button>';
+      }
+      pbox.innerHTML = phtml;
+    }
+    var chips = pbox.querySelectorAll('.chip');
+    for (var k = 0; k < chips.length; k++) {
+      var cw = Number(chips[k].getAttribute('data-w'));
+      chips[k].className = 'chip' + (!manual && s.limit_w === cw && s.enabled ? ' active' : '');
+    }
+    var r = $('range'), n = $('num');
+    r.min = minW; r.max = maxW; n.min = minW; n.max = maxW;
+    if (document.activeElement !== r) r.value = s.limit_w;
+    if (document.activeElement !== n) n.value = s.limit_w;
+    r.style.setProperty('--p', (maxW > minW ? ((Number(r.value) - minW) / (maxW - minW) * 100) : 0) + '%');
+    syncLevelOptions(s);
+    levelSel.value = manual ? String(s.level) : 'auto';
+
+    var lh = $('limitHint');
+    if (manual) {
+      lh.className = 'hint warn';
+      lh.textContent = '当前为手动档位 ' + s.level + '（估算约 ' + s.est_w + 'W），不再按目标功率换算；选回「自动」或点击预设功率可恢复自动。';
+    } else {
+      lh.className = 'hint';
+      lh.textContent = '目标 ' + s.limit_w + 'W → cool_down 档位 ' + s.level + '（估算约 ' + s.est_w + 'W）。本机平台最高 ' + maxW + 'W，共 ' + s.max_level + ' 档。';
+    }
+
+    // 充电上限
+    var socChips = $('socRow').querySelectorAll('.chip');
+    for (var j = 0; j < socChips.length; j++) {
+      var v = socChips[j].getAttribute('data-soc');
+      var on = (v === 'off') ? (s.soc_limit === 0) : (Number(v) === s.soc_limit);
+      socChips[j].className = 'chip ghost' + (on ? ' active' : '');
+    }
+    var sh = $('socHint');
+    if (s.soc_limit === 0) {
+      sh.className = 'hint';
+      sh.textContent = '未开启：电量充到 100% 才停止。设置上限后，达到上限会通过 mmi_charging_enable 物理停充。';
+    } else if (s.soc_stopped) {
+      sh.className = 'hint warn';
+      sh.textContent = '已触发停充：当前 ' + s.cap + '%，回落到 ' + Math.max(0, s.soc_limit - s.soc_gap) + '% 后自动恢复充电。';
+    } else {
+      sh.className = 'hint';
+      sh.textContent = '已开启：充到 ' + s.soc_limit + '% 自动停止，回落到 ' + Math.max(0, s.soc_limit - s.soc_gap) + '% 自动恢复。';
+    }
+  }
+
+  function fail() {
+    document.body.classList.add('disconnected');
+    $('conn').className = 'conn err';
+    $('conn').textContent = '读取失败';
+    if (lastState) $('hero').classList.add('stale');
+  }
+
+  /* ---------- WebUI X / KernelSU 桥：通过 ksu.exec 调用 chargelimit ---------- */
+  var CL = 'CL=/data/adb/modules/chargelimit/bin/chargelimit; [ -f "$CL" ] || CL=/data/adb/modules_update/chargelimit/bin/chargelimit; ';
+  var useSu = false;
+  var execUid = null;
+  var envReady = false;
+
+  function shExec(cmd) {
+    return new Promise(function (resolve) {
+      if (!window.ksu || typeof window.ksu.exec !== 'function') {
+        resolve({ errno: -1, stdout: '', stderr: 'WebUI 桥不可用（未在 WebUI X / KernelSU WebUI 中打开）' });
+        return;
+      }
+      var cb = '__cl_cb_' + Date.now() + '_' + Math.floor(Math.random() * 1000000);
+      var done = false;
+      window[cb] = function (errno, stdout, stderr) {
+        if (done) return;
+        done = true;
+        try { delete window[cb]; } catch (e) { window[cb] = undefined; }
+        resolve({ errno: errno || 0, stdout: stdout || '', stderr: stderr || '' });
+      };
+      try {
+        window.ksu.exec(cmd, '{}', cb);
+      } catch (e) {
+        if (!done) { done = true; resolve({ errno: -1, stdout: '', stderr: String(e) }); }
+      }
+    });
+  }
+
+  function run(cmd) {
+    if (!useSu) return shExec(cmd);
+    return shExec("su -c '" + cmd.replace(/'/g, "'\\''") + "'");
+  }
+
+  function uidOf(res) {
+    var m = String((res && res.stdout) || '').match(/\d+/);
+    return m ? m[0] : '';
+  }
+
+  /* 检测执行身份：WebUI X 正常以 root(uid 0) 执行；若只是 shell 则尝试 su -c 提权 */
+  function initEnv() {
+    return shExec('id -u').then(function (res) {
+      var uid = uidOf(res);
+      execUid = uid || '?';
+      if (uid === '0') { useSu = false; return; }
+      return shExec("su -c 'id -u'").then(function (r2) {
+        if (uidOf(r2) === '0') { useSu = true; }
+      });
+    }).catch(function () {}).then(function () { envReady = true; updateEnv(); });
+  }
+
+  function updateEnv() {
+    var el = $('envInfo');
+    if (!el) return;
+    if (envReady && execUid === '0') {
+      el.textContent = '执行身份: root';
+      el.className = '';
+    } else if (envReady && useSu) {
+      el.textContent = '执行身份: root（经 su 提权）';
+      el.className = '';
+    } else {
+      el.textContent = '⚠ 执行身份: ' + (execUid === '?' || !execUid ? '未知' : 'uid ' + execUid) + '（非 root，只读）— 请在 WebUI X 授予 Root 权限，或把工作模式切到 Magisk';
+      el.className = 'hint warn';
+      el.style.color = 'var(--amber)';
+    }
+  }
+
+  function parseState(res) {
+    var out = String(res.stdout || '');
+    var a = out.indexOf('{'), b = out.lastIndexOf('}');
+    if (a < 0 || b <= a) throw new Error('输出异常: ' + String(res.stderr || out).slice(0, 120));
+    return JSON.parse(out.slice(a, b + 1));
+  }
+
+  function buildArg(query) {
+    /* query 形如: "set&w=50" / "level&n=auto" / "soc&n=80" / "on" / "off" / "cycle" / "restore"
+       也兼容 "action=set&w=50" 写法：首段为动作名 */
+    var parts = String(query).split('&');
+    var action = '', params = {}, i, kv;
+    for (i = 0; i < parts.length; i++) {
+      kv = parts[i].split('=');
+      var k = kv[0], v = kv[1] === undefined ? '' : kv[1];
+      if (i === 0) {
+        action = (k === 'action') ? v : k;
+      } else {
+        params[k] = v;
+      }
+    }
+    if (action === 'on' || action === 'off' || action === 'cycle' || action === 'restore') return action;
+    var mxW = (lastState && Number(lastState.max_w)) || 150;
+    var mnW = (lastState && Number(lastState.min_w)) || 5;
+    var mxL = (lastState && Number(lastState.max_level)) || 15;
+    if (action === 'set') {
+      var w = parseInt(params.w, 10);
+      if (isFinite(w)) return 'set ' + Math.max(mnW, Math.min(mxW, w));
+    } else if (action === 'level') {
+      if (params.n === 'auto') return 'level auto';
+      var n = parseInt(params.n, 10);
+      if (isFinite(n)) return 'level ' + Math.max(1, Math.min(mxL, n));
+    } else if (action === 'soc') {
+      if (params.n === 'off') return 'soc off';
+      var s = parseInt(params.n, 10);
+      if (isFinite(s)) return 'soc ' + Math.max(50, Math.min(100, s));
+    }
+    return '';
+  }
+
+  function actionOk(arg, s) {
+    if (!arg) return true;
+    var p = arg.split(' ');
+    if (p[0] === 'set') return s.enabled === 1 && s.limit_w === Number(p[1]) && !s.level_manual;
+    if (p[0] === 'level') return p[1] === 'auto' ? !s.level_manual : (s.level_manual && s.level === Number(p[1]));
+    if (p[0] === 'soc') return p[1] === 'off' ? s.soc_limit === 0 : s.soc_limit === Number(p[1]);
+    if (p[0] === 'on') return s.enabled === 1;
+    if (p[0] === 'off' || p[0] === 'restore') return s.enabled === 0;
+    return true;
+  }
+
+  var msgTimer = null;
+  function notify(text, isErr) {
+    var el = $('actMsg');
+    if (el) {
+      el.textContent = text || '';
+      el.className = 'hint' + (isErr ? ' warn' : '');
+      el.style.color = isErr ? 'var(--amber)' : 'var(--dim)';
+      if (msgTimer) clearTimeout(msgTimer);
+      msgTimer = setTimeout(function () { if (el.textContent === text) el.textContent = ''; }, 6000);
+    }
+    if (window.ksu && typeof window.ksu.toast === 'function') {
+      try { window.ksu.toast(text); } catch (e) {}
+    }
+  }
+
+  function poll() {
+    if (busy || polling) return;
+    polling = true;
+    var start = envReady ? Promise.resolve() : initEnv();
+    start.then(function () { return run(CL + 'sh "$CL" json'); })
+      .then(function (res) { var s = parseState(res); $('hero').classList.remove('stale'); render(s); })
+      .catch(fail)
+      .then(function () { polling = false; });
+  }
+
+  function act(query) {
+    if (busy) return;
+    var arg = buildArg(query);
+    busy = true;
+    var cmd = arg ? (CL + 'sh "$CL" ' + arg + ' 2>&1; sh "$CL" json') : (CL + 'sh "$CL" json');
+    var start = envReady ? Promise.resolve() : initEnv();
+    start.then(function () { return run(cmd); })
+      .then(function (res) {
+        var out = String(res.stdout || '');
+        var idx = out.indexOf('{');
+        var msg = (idx > 0 ? out.slice(0, idx) : '').trim().replace(/\s+/g, ' ');
+        var s = parseState(res);
+        $('hero').classList.remove('stale');
+        render(s);
+        if (arg && !actionOk(arg, s)) {
+          var why = (execUid !== '0' && !useSu)
+            ? '当前不是 root 身份（uid ' + execUid + '），无法写入配置'
+            : (/权限|denied|not permitted|Read-only/i.test(msg + ' ' + (res.stderr || '')) ? '没有写入权限' : '设置没有变化');
+          notify('操作未生效（' + why + '）' + (msg ? '：' + msg : ''), true);
+          updateEnv();
+        } else if (arg) {
+          notify(msg || '已执行', false);
+        }
+      })
+      .catch(function (e) { fail(); notify('操作失败: ' + (e && e.message ? e.message : e), true); })
+      .then(function () { busy = false; });
+  }
+
+  // 事件绑定
+  $('enabled').addEventListener('change', function () {
+    act(this.checked ? 'on' : 'off');
+  });
+  $('presets').addEventListener('click', function (e) {
+    var b = e.target.closest('.chip');
+    if (!b) return;
+    act('set&w=' + b.getAttribute('data-w'));
+  });
+  $('socRow').addEventListener('click', function (e) {
+    var b = e.target.closest('.chip');
+    if (!b) return;
+    var v = b.getAttribute('data-soc');
+    act(v === 'off' ? 'soc&n=off' : 'soc&n=' + v);
+  });
+  levelSel.addEventListener('change', function () {
+    act('level&n=' + encodeURIComponent(this.value));
+  });
+  $('range').addEventListener('input', function () {
+    $('num').value = this.value;
+    var mn = Number(this.min) || 5, mx = Number(this.max) || 150;
+    this.style.setProperty('--p', (mx > mn ? ((Number(this.value) - mn) / (mx - mn) * 100) : 0) + '%');
+  });
+  $('range').addEventListener('change', function () {
+    act('set&w=' + this.value);
+  });
+  $('applyW').addEventListener('click', function () {
+    var r = $('range');
+    var mn = Number(r.min) || 5, mx = Number(r.max) || 150;
+    var w = Math.round(Number($('num').value));
+    if (!isFinite(w)) return;
+    w = Math.max(mn, Math.min(mx, w));
+    $('num').value = w;
+    act('set&w=' + w);
+  });
+  $('num').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); $('applyW').click(); this.blur(); }
+  });
+  $('cycleBtn').addEventListener('click', function () { act('cycle'); });
+  $('restoreBtn').addEventListener('click', function () {
+    if (confirm('关闭功率限制并还原为原厂充电？')) act('restore');
+  });
+
+  poll();
+  setInterval(poll, 2000);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) poll();
+  });
+})();
+</script>
+</body>
+</html>

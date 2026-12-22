@@ -1,0 +1,11 @@
+{
+  "title": "安如磐石",
+  "windowResize": false,
+  "exitConfirm": false,
+  "backHandler": true,
+  "permissions": [
+    "kernelsu.permission.SHELL"
+  ],
+  "caching": false,
+  "pullToRefresh": true
+}
