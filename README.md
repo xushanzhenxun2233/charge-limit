@@ -2,6 +2,9 @@
 
 面向一加 / OPPO / 真我（`oplus_chg_v2` 充电框架）的 Magisk / KernelSU / APatch 模块，用于**限制超级闪充的充电功率**，在不换充电器的前提下保护电池。
 
+
+> 本项目仅为个人设备充电控制学习与自用整理，按「现状」提供；档位与瓦数为驱动表估算，实际以页面「实测功率」为准，不保证适用于其他机型或系统版本。
+
 已实测两台平台：
 
 - **一加 10T / Ace Pro（PGP110，SM8475，Android 13 / ColorOS 13.1，Magisk 31.1，双电芯）** — v1.0 起即可用。
@@ -238,3 +241,49 @@ HTTP_PORT=8899     # 本机网页控制台端口（仅监听 127.0.0.1），0=�
 - 不要同时使用多个会写 `cool_down` / `mmi_charging_enable` 的模块，可能互相覆盖。
 - 长期使用低功率充电会明显延长充电时间；建议按需选择档位（日常 30W 左右，急用再切高）。
 - **新机当前为「伪回锁」状态**：本模块不刷机、不解锁/回锁、不刷内核、不触发 fastboot，只写 sysfs 节点与 `/data/adb` 模块目录，不影响该状态。**不要在这台机器上做 OTA 或刷写操作**，否则可能导致 root 丢失或启动异常；如确需升级，请先完整备份并确认 KernelSU 的注入方案可恢复。OTA 后也不要想当然地认为模块仍生效，先看 `chargelimit status` 的实测功率。
+
+---
+
+## 七、常见问题
+
+<details>
+<summary><b>Q1：为什么页面显示的「实测功率」和目标瓦数不一致？</b></summary>
+
+A：档位与瓦数的换算来自驱动档位-电流表（150W 双电芯约 10W/档；100W 单电芯按 `SVOOC_1_0` 表 × 10V 估算），不同充电器、电量阶段与协议（VOOC / UFCS / PPS / PD）下实际功率会不同，且后段恒压会自然降流。请以页面「实测功率」为准；偏差较大时可用 `chargelimit level <档位>` 手动校准并写入 `LEVEL=`。
+
+</details>
+
+<details>
+<summary><b>Q2：SM8850 上为什么 UFCS / PPS 充电时输入电流显示 0？</b></summary>
+
+A：该平台内核未把输入电流暴露到 sysfs（`usb/current_now`、`battery_log.wired_ibus_ma`、UCSI 均为 0）。v1.5.1 起页面显示 `电压 × ≤限流上限（按限流上限估算）` 并标注估算，电池侧 `current_now` 仍为实测值。
+
+</details>
+
+<details>
+<summary><b>Q3：cool_down 档位偶尔跳回 7 / 9 / 12 是写入失败吗？</b></summary>
+
+A：不是。v1.7.0 起在有 `COOL_DOWN` 投票器的平台通过 `force_val` + `force_active=1` 直接锁死档位，系统 SMART_CHG 无法再放宽；旧平台或检测不到投票器时退回每轮轮询重写。若 `force_active=1`，可能是其它模块（如 cvchg）强制接管，本模块会让出并提示，可用 `chargelimit raw` 查看 `[votable/COOL_DOWN]` 段。
+
+</details>
+
+<details>
+<summary><b>Q4：预估充满时间准吗？</b></summary>
+
+A：这是基于约 45 秒指数滑动平均电流的**线性估算**，未建模 80% 后的恒压降流阶段，实际充满通常略长；温度变化、亮屏使用与系统温控降档也会让估算跳动，仅供参考。
+
+</details>
+
+<details>
+<summary><b>Q5：可以同时用其它充电控制 / 恒压限流模块吗？</b></summary>
+
+A：本模块只写 `cool_down` 与 `mmi_charging_enable`，不碰 `UFCS_CURR` / `PPS_CURR` 等投票器。与 `cvchg` 共存时 SVOOC 下本模块生效、UFCS/PPS 下两者取更严者；但不要叠加多个同时写 `cool_down` 的模块，以免互相覆盖。
+
+</details>
+
+<details>
+<summary><b>Q6：怎么临时恢复原厂满速或彻底卸载？</b></summary>
+
+A：临时恢复执行 `chargelimit off`（或 `ENABLED=0`）；彻底卸载在 Magisk / KernelSU 中移除模块并重启，`uninstall.sh` 会还原 `cool_down=0`、`mmi_charging_enable=1` 并删除 `/data/adb/chargelimit`。
+
+</details>
